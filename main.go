@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	rt "tfc-pipeline-run-task/runTask"
@@ -22,22 +23,26 @@ type Job struct {
 // Queue to store the jobs (JSON payloads)
 var jobQueue = make(chan Job, 200)
 
+// isScriptPath reports whether filename stays inside the "scripts" directory.
+func isScriptPath(filename string) bool {
+	clean := filepath.Clean(filename)
+	return filepath.IsLocal(clean) && strings.HasPrefix(clean, "scripts"+string(filepath.Separator))
+}
+
 func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) error {
 	log.Printf("Received filename: %s\n", filename)
 	log.Printf("Received shasum: %s\n", shasum)
 	log.Printf("Received payload: %v\n", payload)
 
+	// Only run files under the "scripts" directory. This must happen before the
+	// filesystem is touched.
+	if !isScriptPath(filename) {
+		return fmt.Errorf("ERROR: path must be inside `scripts`")
+	}
+
 	// Check if file exists
 	if _, err := os.Stat(filename); os.IsNotExist(err) {
 		return fmt.Errorf("ERROR: File %s does not exist", filename)
-
-	} // Ensure it's only targeting files under the "scripts" path
-	if strings.HasPrefix(filename, "scripts") {
-		return fmt.Errorf("ERROR: path must start with `scripts`")
-
-	} // and prevent escape an attempt
-	if strings.Contains(filename, "..") {
-		return fmt.Errorf("ERROR: path cannot contain `..`")
 	}
 
 	// if it exists, check it matches the shasum256
