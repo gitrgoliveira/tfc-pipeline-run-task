@@ -1,0 +1,46 @@
+package runTask
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func writeArchive(t *testing.T, name string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "a.tar.gz")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz := gzip.NewWriter(f)
+	defer gz.Close()
+	tw := tar.NewWriter(gz)
+	defer tw.Close()
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: 1, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestExtractTarGz(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "out")
+	if err := extractTarGz(writeArchive(t, "dir/ok.tf"), dest); err != nil {
+		t.Fatalf("safe entry rejected: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "dir", "ok.tf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTarGz(writeArchive(t, "../escaped"), dest); err == nil {
+		t.Fatal("entry outside the destination was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "..", "escaped")); !os.IsNotExist(err) {
+		t.Fatal("file was written outside the destination")
+	}
+}

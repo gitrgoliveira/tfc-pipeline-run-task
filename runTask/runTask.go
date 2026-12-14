@@ -101,6 +101,11 @@ func extractTarGz(tarGzFile, destination string) error {
 			return err
 		}
 
+		// Reject entries that would be written outside the destination
+		if !filepath.IsLocal(header.Name) {
+			return fmt.Errorf("unsafe path in archive: %s", header.Name)
+		}
+
 		// Extract the file to the specified destination
 		target := filepath.Join(destination, header.Name)
 
