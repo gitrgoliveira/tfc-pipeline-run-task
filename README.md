@@ -60,6 +60,8 @@ The scripts are then run in a unique folder that contains:
 
 If the configuration version or the plan cannot be downloaded, or the configuration cannot be unpacked, no script runs and the run task reports a failure. It also reports a failure when a job stops for another reason. The server log says why.
 
+A command that exits with a code other than 0 fails the run task, and the lines after it still run. If you want a failure to warn without blocking the run, set the run task's enforcement level to advisory in Terraform Cloud/Enterprise.
+
 A configuration over 100 MiB compressed, 1 GiB unpacked or 100,000 entries counts as one that cannot be unpacked. The access token TFC sends lasts 10 minutes, so a job has 7 minutes from when its request arrives, including time waiting behind other jobs, to download its files and run its script. A command still running then is stopped, the lines after it are not run, and each is reported as an error. When a command is stopped or fails, the processes it started are stopped too, as are any that keep its output open after it exits.
 
 ### Setting up your Run Task for testing

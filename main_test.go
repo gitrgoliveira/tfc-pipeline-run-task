@@ -281,6 +281,39 @@ func TestProcessJobPastDeadline(t *testing.T) {
 	}
 }
 
+func TestProcessJobFailsOnNonZeroExit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+
+	marker := filepath.Join(dir, "ran")
+	script := filepath.Join(dir, "script.sh")
+	if err := os.WriteFile(script, []byte("false\ntouch "+marker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var report string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		report = string(body)
+	}))
+	defer server.Close()
+
+	processJob(Job{
+		Deadline: time.Now().Add(time.Minute),
+		Payload:  rt.RunTaskPayload{RunID: "run-nonzero", Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script,
+	})
+
+	for _, want := range []string{`"status":"failed"`, "At least one command failed"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("callback received %q, want it to contain %s", report, want)
+		}
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the line after the failed command did not run: %v", err)
+	}
+}
+
 func TestHandlePayloadInvalidShasum(t *testing.T) {
 	payload := rt.RunTaskPayload{
 		RunID: "run-abc",

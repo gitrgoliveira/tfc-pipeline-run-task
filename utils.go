@@ -65,9 +65,7 @@ func RunCommands(ctx context.Context, workspace string, commandsFilePath string,
 
 			if result.ExitCode == 0 {
 				level = "info"
-			} else if result.ExitCode > 0 {
-				level = "warning"
-			} else if result.ExitCode < 0 {
+			} else {
 				level = "error"
 			}
 
