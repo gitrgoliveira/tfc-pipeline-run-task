@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	rt "tfc-pipeline-run-task/runTask"
 )
@@ -75,7 +76,6 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 	if !matches {
 		message := fmt.Sprintf("File %q does not match the checksum", filename)
 		log.Println(message)
-		// rt.SendError(message, payload)
 		return errors.New(message)
 	}
 
@@ -155,6 +155,17 @@ func okResponse(w http.ResponseWriter) {
 	w.Write([]byte("200 OK"))
 }
 
+// newServer limits how long a client can hold a connection: the body has to be
+// read before its signature can be checked.
+func newServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+}
+
 func main() {
 	// Start the job processor in a separate goroutine
 	go processJobs()
@@ -172,7 +183,7 @@ func main() {
 			// Start the server on port 80
 			log.Println("Server listening on port 80...")
 
-			log.Fatal(http.ListenAndServe(":80", nil))
+			log.Fatal(newServer(":80").ListenAndServe())
 		}
 	}
 }
@@ -278,11 +289,8 @@ func processJob(job Job) {
 		fail("Could not prepare the task result", err)
 		return
 	}
-	// For debugging
-	log.Println("Sending Payload: ", string(jsonResultData))
 	err = rt.SendPatchRequest(payload.TaskResultCallbackURL, jsonResultData, payload.AccessToken)
 	if err != nil {
-		log.Println(err.Error())
-		return
+		fail("Could not report the task result", err)
 	}
 }

@@ -301,3 +301,88 @@ func TestLocalHandleRequestQuotesLogNewlines(t *testing.T) {
 		}
 	}
 }
+
+func TestProcessJobReportsFinalPatchFailure(t *testing.T) {
+	scriptDir := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+
+	script := filepath.Join(scriptDir, "script.sh")
+	if err := os.WriteFile(script, []byte("true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch {
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		if len(bodies) == 1 {
+			http.Error(w, "outcomes too large", http.StatusUnprocessableEntity)
+		}
+	}))
+	defer server.Close()
+
+	processJob(Job{
+		Payload: rt.RunTaskPayload{
+			RunID:                 fmt.Sprintf("run-patch-fail-%d", time.Now().UnixNano()),
+			Stage:                 "post_plan",
+			TaskResultCallbackURL: server.URL,
+		},
+		Path: script,
+	})
+
+	if len(bodies) != 2 {
+		t.Fatalf("PATCH requests = %d, want 2", len(bodies))
+	}
+	for _, want := range []string{`"status":"failed"`, "Could not report the task result"} {
+		if !strings.Contains(bodies[1], want) {
+			t.Errorf("second PATCH body = %q, want it to contain %s", bodies[1], want)
+		}
+	}
+}
+
+func TestNewServerTimeouts(t *testing.T) {
+	server := newServer(":80")
+	if server.Addr != ":80" {
+		t.Errorf("Addr = %q, want :80", server.Addr)
+	}
+	if server.Handler != nil {
+		t.Errorf("Handler = %v, want nil", server.Handler)
+	}
+	if server.ReadHeaderTimeout <= 0 || server.ReadTimeout <= 0 || server.IdleTimeout <= 0 {
+		t.Errorf("timeouts = %s, %s, %s, want all set", server.ReadHeaderTimeout, server.ReadTimeout, server.IdleTimeout)
+	}
+}
+
+func TestProcessJobDoesNotLogScriptOutput(t *testing.T) {
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	scriptDir := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+
+	script := filepath.Join(scriptDir, "script.sh")
+	if err := os.WriteFile(script, []byte("echo secret-script-output\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+
+	processJob(Job{
+		Payload: rt.RunTaskPayload{
+			RunID:                 fmt.Sprintf("run-no-log-%d", time.Now().UnixNano()),
+			Stage:                 "post_plan",
+			TaskResultCallbackURL: server.URL,
+		},
+		Path: script,
+	})
+
+	if strings.Contains(logged.String(), "secret-script-output") {
+		t.Fatalf("log contains script output: %s", logged.String())
+	}
+}

@@ -60,6 +60,8 @@ The scripts are then run in a unique folder that contains:
 
 If the configuration version or the plan cannot be downloaded, or the configuration cannot be unpacked, no script runs and the run task reports a failure. It also reports a failure when a job stops for another reason. The server log says why.
 
+A configuration over 100 MiB compressed, 1 GiB unpacked or 100,000 entries counts as one that cannot be unpacked. A command that runs for more than 10 minutes is stopped and reported as an error.
+
 ### Setting up your Run Task for testing
 If you are just experimenting in your own laptop you need to:
  * Export `TFC_RUN_TASK_HMAC_KEY` and run `docker compose up --build`

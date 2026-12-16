@@ -2,14 +2,25 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
+
 	rt "tfc-pipeline-run-task/runTask"
+)
+
+// Jobs run one at a time, so a command that never exits would block every later
+// one. Variables so tests can lower them.
+var (
+	commandTimeout   = 10 * time.Minute
+	commandWaitDelay = 5 * time.Second
 )
 
 type CommandResult struct {
@@ -82,13 +93,23 @@ func runCommand(workingDirectory string, command string) (*CommandResult, error)
 	head := parts[0]
 	parts = parts[1:]
 
-	cmd := exec.Command(head, parts...)
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, head, parts...)
 	cmd.Dir = workingDirectory
+	cmd.WaitDelay = commandWaitDelay
 	output, err := cmd.CombinedOutput()
 
 	exitCode := 0
-	if err != nil {
-		if exitError, ok := err.(*exec.ExitError); ok {
+	// ErrWaitDelay means the command exited 0 but a child kept its output open
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		if ctx.Err() != nil {
+			message := fmt.Sprintf("Stopped: %q did not finish within %s", command, commandTimeout)
+			log.Println(message)
+			output = append(output, "\n"+message...)
+			exitCode = -1 // RunCommands reports this as an error
+		} else if exitError, ok := err.(*exec.ExitError); ok {
 			exitCode = exitError.ExitCode()
 		} else {
 			return nil, err

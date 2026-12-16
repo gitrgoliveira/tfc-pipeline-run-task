@@ -19,6 +19,14 @@ import (
 // blocking the job queue, and leaves time to fetch a large configuration.
 var httpClient = &http.Client{Timeout: 5 * time.Minute}
 
+// Limits on a downloaded configuration archive, so a compressed bomb cannot
+// fill the temp disk. Variables so tests can lower them.
+var (
+	maxArchiveBytes   int64 = 100 << 20
+	maxExtractedBytes int64 = 1 << 30
+	maxArchiveEntries       = 100_000
+)
+
 // checkStatus rejects any answer but 200 OK. The error names the host only,
 // never the path or query, because TFC URLs can be signed.
 func checkStatus(resp *http.Response, request, nextStep string) error {
@@ -79,10 +87,13 @@ func DownloadConfigVersion(url, token, folder string) error {
 	defer os.Remove(tarFile.Name())
 	defer tarFile.Close()
 
-	// Copy the response body to the temporary file
-	_, err = io.Copy(tarFile, resp.Body)
+	// Copy the response body to the temporary file, up to maxArchiveBytes
+	written, err := io.Copy(tarFile, io.LimitReader(resp.Body, maxArchiveBytes+1))
 	if err != nil {
 		return err
+	}
+	if written > maxArchiveBytes {
+		return fmt.Errorf("configuration archive exceeds maximum download size of %d bytes", maxArchiveBytes)
 	}
 
 	// Close the temporary file
@@ -121,6 +132,8 @@ func extractTarGz(tarGzFile, destination string) error {
 
 	// Symlinks are made last, so no file or directory is written through one
 	var links []*tar.Header
+	entries := 0
+	var extractedBytes int64
 
 	// Extract files from the tar archive
 	for {
@@ -130,6 +143,11 @@ func extractTarGz(tarGzFile, destination string) error {
 				break
 			}
 			return err
+		}
+
+		entries++
+		if entries > maxArchiveEntries {
+			return fmt.Errorf("configuration archive exceeds maximum entry count of %d", maxArchiveEntries)
 		}
 
 		// Reject entries that would be written outside the destination
@@ -150,6 +168,12 @@ func extractTarGz(tarGzFile, destination string) error {
 			}
 
 		case tar.TypeReg:
+			// header.Size is all the entry can yield, sparse holes included
+			if header.Size > maxExtractedBytes-extractedBytes {
+				return fmt.Errorf("configuration archive exceeds maximum extracted size of %d bytes", maxExtractedBytes)
+			}
+			extractedBytes += header.Size
+
 			// Create the file and copy contents
 			err = os.MkdirAll(filepath.Dir(target), os.ModePerm)
 			if err != nil {

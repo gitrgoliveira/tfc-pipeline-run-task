@@ -21,7 +21,7 @@ func writeArchive(t *testing.T, name string, mode int64) string {
 	return writeEntries(t, &tar.Header{Name: name, Mode: mode, Size: 1, Typeflag: tar.TypeReg})
 }
 
-// writeEntries writes a tar.gz with the given entries. Each regular file holds "x".
+// writeEntries writes a tar.gz with the given entries. Each regular file holds header.Size "x" bytes.
 func writeEntries(t *testing.T, headers ...*tar.Header) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "a.tar.gz")
@@ -41,7 +41,7 @@ func writeEntries(t *testing.T, headers ...*tar.Header) string {
 		if header.Typeflag != tar.TypeReg {
 			continue
 		}
-		if _, err := tw.Write([]byte("x")); err != nil {
+		if _, err := tw.Write(bytes.Repeat([]byte("x"), int(header.Size))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -312,4 +312,120 @@ func TestTransportErrorsRedactSignedURL(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDownloadConfigVersionSizeLimit(t *testing.T) {
+	archive := writeArchive(t, "main.tf", 0o600)
+	info, err := os.Stat(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, archive)
+	}))
+	defer server.Close()
+
+	prev := maxArchiveBytes
+	t.Cleanup(func() { maxArchiveBytes = prev })
+
+	maxArchiveBytes = info.Size()
+	if err := DownloadConfigVersion(server.URL, "token", t.TempDir()); err != nil {
+		t.Fatalf("archive at limit failed: %v", err)
+	}
+
+	maxArchiveBytes = info.Size() - 1
+	workspace := t.TempDir()
+	err = DownloadConfigVersion(server.URL, "token", workspace)
+	if err == nil {
+		t.Fatal("oversized archive was accepted")
+	}
+	if !strings.Contains(err.Error(), "download size") {
+		t.Errorf("error = %q, want it to mention download size", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(workspace, "main.tf")); !os.IsNotExist(statErr) {
+		t.Fatalf("main.tf should not be extracted after download limit error (stat err = %v)", statErr)
+	}
+}
+
+func TestExtractTarGzExtractedSizeLimit(t *testing.T) {
+	prev := maxExtractedBytes
+	t.Cleanup(func() { maxExtractedBytes = prev })
+	maxExtractedBytes = 10
+
+	t.Run("at limit", func(t *testing.T) {
+		archive := writeEntries(t,
+			&tar.Header{Name: "a.tf", Mode: 0o600, Size: 5, Typeflag: tar.TypeReg},
+			&tar.Header{Name: "b.tf", Mode: 0o600, Size: 5, Typeflag: tar.TypeReg},
+		)
+		if err := extractTarGz(archive, t.TempDir()); err != nil {
+			t.Fatalf("archive at extracted size limit failed: %v", err)
+		}
+	})
+
+	t.Run("single file over limit", func(t *testing.T) {
+		archive := writeEntries(t,
+			&tar.Header{Name: "big.tf", Mode: 0o600, Size: 11, Typeflag: tar.TypeReg},
+		)
+		dest := t.TempDir()
+		err := extractTarGz(archive, dest)
+		if err == nil {
+			t.Fatal("oversized file was accepted")
+		}
+		if !strings.Contains(err.Error(), "extracted size") {
+			t.Errorf("error = %q, want it to mention extracted size", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dest, "big.tf")); !os.IsNotExist(statErr) {
+			t.Fatalf("big.tf should not exist after extracted size error (stat err = %v)", statErr)
+		}
+	})
+
+	t.Run("combined files over limit", func(t *testing.T) {
+		archive := writeEntries(t,
+			&tar.Header{Name: "a.tf", Mode: 0o600, Size: 6, Typeflag: tar.TypeReg},
+			&tar.Header{Name: "b.tf", Mode: 0o600, Size: 6, Typeflag: tar.TypeReg},
+		)
+		dest := t.TempDir()
+		err := extractTarGz(archive, dest)
+		if err == nil {
+			t.Fatal("combined files over limit were accepted")
+		}
+		if !strings.Contains(err.Error(), "extracted size") {
+			t.Errorf("error = %q, want it to mention extracted size", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dest, "b.tf")); !os.IsNotExist(statErr) {
+			t.Fatalf("b.tf should not exist after extracted size error (stat err = %v)", statErr)
+		}
+	})
+}
+
+func TestExtractTarGzEntryLimit(t *testing.T) {
+	prev := maxArchiveEntries
+	t.Cleanup(func() { maxArchiveEntries = prev })
+	maxArchiveEntries = 2
+
+	t.Run("at limit", func(t *testing.T) {
+		archive := writeEntries(t,
+			&tar.Header{Name: "a.tf", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+			&tar.Header{Name: "b.tf", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		)
+		if err := extractTarGz(archive, t.TempDir()); err != nil {
+			t.Fatalf("archive at entry limit failed: %v", err)
+		}
+	})
+
+	t.Run("over limit", func(t *testing.T) {
+		archive := writeEntries(t,
+			&tar.Header{Name: "a.tf", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+			&tar.Header{Name: "dir", Mode: 0o700, Typeflag: tar.TypeDir},
+			&tar.Header{Name: "c.tf", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		)
+		err := extractTarGz(archive, t.TempDir())
+		if err == nil {
+			t.Fatal("archive over entry limit was accepted")
+		}
+		if !strings.Contains(err.Error(), "entry count") {
+			t.Errorf("error = %q, want it to mention entry count", err)
+		}
+	})
 }
