@@ -2,7 +2,11 @@ package runTask
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"errors"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -200,13 +204,25 @@ func TestDownloadConfigVersionStatus(t *testing.T) {
 }
 
 func TestSendPatchRequestStatus(t *testing.T) {
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	wantBody := `{"errors":[{"detail":"invalid token"}]}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"errors":[{"detail":"invalid token"}]}`, http.StatusUnauthorized)
+		http.Error(w, wantBody+strings.Repeat("x", maxErrorBodyBytes)+"tail-beyond-limit", http.StatusUnauthorized)
 	}))
 	defer server.Close()
 
 	err := SendPatchRequest(server.URL+"/signed-path?sig=signed-query", []byte(`{}`), "token")
 	assertStatusError(t, err, server.URL, "result report", "401")
+	if !strings.Contains(logged.String(), wantBody) {
+		t.Errorf("log = %q, want it to contain %q", logged.String(), wantBody)
+	}
+	if strings.Contains(logged.String(), "tail-beyond-limit") {
+		t.Errorf("log was not limited to %d bytes of the response", maxErrorBodyBytes)
+	}
 }
 
 // assertStatusError checks that err names the request, host and status, and
@@ -223,5 +239,77 @@ func assertStatusError(t *testing.T, err error, serverURL, request, status strin
 	}
 	if strings.Contains(err.Error(), "signed") {
 		t.Errorf("error = %q, must not contain the path or query", err)
+	}
+}
+
+func TestTransportErrorsRedactSignedURL(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closed.Close()
+	closedHost := strings.TrimPrefix(closed.URL, "http://")
+
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, closed.URL+"/redirect-secret?sig=redirect-query", http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+
+	calls := map[string]func(target string) error{
+		"DownloadPlan": func(target string) error {
+			return DownloadPlan(target, "token", filepath.Join(t.TempDir(), "plan.json"))
+		},
+		"SendPatchRequest": func(target string) error {
+			return SendPatchRequest(target, []byte(`{}`), "token")
+		},
+	}
+
+	for name, call := range calls {
+		t.Run(name+"/closed", func(t *testing.T) {
+			err := call(closed.URL + "/signed-path?sig=signed-query")
+			if err == nil {
+				t.Fatalf("%s to closed server succeeded, want error", name)
+			}
+			if !strings.Contains(err.Error(), closedHost) {
+				t.Errorf("error = %q, want it to contain host %q", err, closedHost)
+			}
+			for _, secret := range []string{"signed-path", "signed-query"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error = %q, must not contain %q", err, secret)
+				}
+			}
+			var opErr *net.OpError
+			if !errors.As(err, &opErr) {
+				t.Errorf("error = %q, want wrapped *net.OpError cause", err)
+			}
+		})
+
+		t.Run(name+"/redirect", func(t *testing.T) {
+			err := call(redirect.URL + "/signed-path?sig=signed-query")
+			if err == nil {
+				t.Fatalf("%s redirecting to closed server succeeded, want error", name)
+			}
+			if !strings.Contains(err.Error(), closedHost) {
+				t.Errorf("error = %q, want it to contain host %q", err, closedHost)
+			}
+			for _, secret := range []string{"signed-path", "signed-query", "redirect-secret", "redirect-query"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error = %q, must not contain %q", err, secret)
+				}
+			}
+			var opErr *net.OpError
+			if !errors.As(err, &opErr) {
+				t.Errorf("error = %q, want wrapped *net.OpError cause", err)
+			}
+		})
+
+		t.Run(name+"/invalid-url", func(t *testing.T) {
+			err := call(closed.URL + "/signed-path?sig=signed-query\n")
+			if err == nil {
+				t.Fatalf("%s with invalid URL succeeded, want error", name)
+			}
+			for _, secret := range []string{"signed-path", "signed-query"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error = %q, must not contain %q", err, secret)
+				}
+			}
+		})
 	}
 }

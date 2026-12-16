@@ -39,8 +39,8 @@ func isScriptPath(filename string) bool {
 }
 
 func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) error {
-	log.Printf("Received filename: %s\n", filename)
-	log.Printf("Received shasum: %s\n", shasum)
+	log.Printf("Received filename: %q\n", filename)
+	log.Printf("Received shasum: %q\n", shasum)
 	// Never log the whole payload: it holds the access token. run_id and stage are
 	// quoted because they are not validated yet.
 	log.Printf("Received payload for run %q, stage %q\n", payload.RunID, payload.Stage)
@@ -58,7 +58,7 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 
 	// Check if file exists
 	if _, err := os.Stat(filename); os.IsNotExist(err) {
-		return fmt.Errorf("ERROR: File %s does not exist", filename)
+		return fmt.Errorf("ERROR: File %q does not exist", filename)
 	}
 
 	expectedHash, ok := strings.CutPrefix(shasum, "sha256:")
@@ -69,17 +69,17 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 	// if it exists, check it matches the shasum256
 	matches, err := FileMatchesSHA256(filename, expectedHash)
 	if err != nil {
-		return fmt.Errorf("ERROR when calculating hash %s", err.Error())
+		return fmt.Errorf("ERROR when calculating hash %q", err.Error())
 	}
 	// if it doesn't, return 400 Bad Request
 	if !matches {
-		message := fmt.Sprintf("File %s does not match the checksum", filename)
+		message := fmt.Sprintf("File %q does not match the checksum", filename)
 		log.Println(message)
 		// rt.SendError(message, payload)
-		return fmt.Errorf(message)
+		return errors.New(message)
 	}
 
-	log.Printf("File %s exists and matches the checksum\n", filename)
+	log.Printf("File %q exists and matches the checksum\n", filename)
 
 	if payload.Stage == "test" {
 		log.Println("Test payload received. Job will not be aded to the queue")
@@ -188,8 +188,8 @@ func processJob(job Job) {
 
 	log.Printf("Processing %s %+v\n", payload.Stage, payload.RunID)
 
-	// fail reports a failed run task, so TFC does not wait for a timeout. The
-	// error stays in the log: it can hold a signed download URL.
+	// fail reports a failed run task, so TFC does not wait for a timeout. TFC gets
+	// only the message; the error itself stays in the server log.
 	fail := func(message string, err error) {
 		log.Println(err.Error())
 		if err := rt.SendError(message+", see the run task server log", payload); err != nil {

@@ -42,18 +42,31 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 
 	runID := fmt.Sprintf("run-cleanup-%d", time.Now().UnixNano())
 	stage := "post_plan"
+	pattern := filepath.Join(tmpDir, runID+"-*")
+
+	var created []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The failure report is sent while the workspace still exists
+		created, _ = filepath.Glob(pattern)
+	}))
+	defer server.Close()
 
 	processJob(Job{
 		Payload: rt.RunTaskPayload{
-			RunID:          runID,
-			Stage:          stage,
-			AccessToken:    "secret-token",
-			PlanJsonAPIURL: "http://127.0.0.1:1",
+			RunID:                 runID,
+			Stage:                 stage,
+			AccessToken:           "secret-token",
+			PlanJsonAPIURL:        "http://127.0.0.1:1",
+			TaskResultCallbackURL: server.URL,
 		},
 		Path: "scripts/pre_plan.sh",
 	})
 
-	matches, err := filepath.Glob(filepath.Join(tmpDir, runID+"-*"))
+	if len(created) != 1 {
+		t.Fatalf("workspaces seen by the failure report = %v, want 1", created)
+	}
+
+	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,5 +262,42 @@ func TestHandlePayloadDoesNotLogAccessToken(t *testing.T) {
 	}
 	if !strings.Contains(logged.String(), payload.RunID) {
 		t.Fatalf("log does not name the run: %s", logged.String())
+	}
+}
+
+func TestLocalHandleRequestQuotesLogNewlines(t *testing.T) {
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	t.Setenv(hmacKeyEnv, "k")
+	body := `{"stage":"test","run_id":"run-abc"}`
+	// A missing file, and a path below a file, which fails only when it is hashed
+	for path, message := range map[string]string{
+		"/scripts/x%0AFORGED_PATH_LINE":             "does not exist",
+		"/scripts/pre_plan.sh/x%0AFORGED_PATH_LINE": "calculating hash",
+	} {
+		logged.Reset()
+		req := httptest.NewRequest(http.MethodPost, path+"?shasum=sha256:abc%0AFORGED_SHASUM_LINE", strings.NewReader(body))
+		req.Header.Set(signatureHeader, sign("k", body))
+		res := httptest.NewRecorder()
+		LocalHandleRequest(res, req)
+
+		if res.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want %d: %s", res.Code, http.StatusBadRequest, res.Body)
+		}
+
+		out := logged.String()
+		for _, forged := range []string{"\nFORGED_PATH_LINE", "\nFORGED_SHASUM_LINE"} {
+			if strings.Contains(out, forged) {
+				t.Errorf("log contains unescaped newline injection %q:\n%s", forged, out)
+			}
+		}
+		for _, want := range []string{`\nFORGED_PATH_LINE`, `\nFORGED_SHASUM_LINE`, message} {
+			if !strings.Contains(out, want) {
+				t.Errorf("log does not contain expected escaped entry %q:\n%s", want, out)
+			}
+		}
 	}
 }

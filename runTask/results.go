@@ -70,10 +70,13 @@ func createErrorResult(message string) RunTaskResult {
 	return result
 }
 
+// maxErrorBodyBytes caps how much of a rejected TFC response is logged.
+const maxErrorBodyBytes = 4 << 10
+
 func SendPatchRequest(url string, payload []byte, authToken string) error {
 	req, err := http.NewRequest(http.MethodPatch, url, bytes.NewBuffer(payload))
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 
 	req.Header.Set("Content-Type", "application/vnd.api+json")
@@ -81,13 +84,13 @@ func SendPatchRequest(url string, payload []byte, authToken string) error {
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	defer resp.Body.Close()
 
 	if err := checkStatus(resp, "result report", "see TFC's response in this log, then queue a new run in TFC"); err != nil {
 		// The body says why TFC rejected the report
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		log.Printf("TFC response: %s", body)
 		return err
 	}

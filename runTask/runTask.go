@@ -3,10 +3,12 @@ package runTask
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,19 +28,33 @@ func checkStatus(resp *http.Response, request, nextStep string) error {
 	return nil
 }
 
+// redactURLError cuts the URL in a *url.Error down to its host, as checkStatus
+// does: TFC URLs can be signed, and the error text prints the whole URL.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		u, parseErr := url.Parse(urlErr.URL)
+		urlErr.URL = ""
+		if parseErr == nil {
+			urlErr.URL = u.Host
+		}
+	}
+	return err
+}
+
 // getWithToken sends a GET request with a bearer token. The caller closes the
 // body of the response it gets back.
 func getWithToken(url, token, request string) (*http.Response, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, redactURLError(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/vnd.api+json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, redactURLError(err)
 	}
 	if err := checkStatus(resp, request, "queue a new run in TFC to get a fresh token and URL"); err != nil {
 		resp.Body.Close()
@@ -118,7 +134,7 @@ func extractTarGz(tarGzFile, destination string) error {
 
 		// Reject entries that would be written outside the destination
 		if !filepath.IsLocal(header.Name) {
-			return fmt.Errorf("unsafe path in archive: %s", header.Name)
+			return fmt.Errorf("unsafe path in archive: %q", header.Name)
 		}
 
 		// Extract the file to the specified destination
@@ -156,7 +172,7 @@ func extractTarGz(tarGzFile, destination string) error {
 			links = append(links, header)
 
 		default:
-			return fmt.Errorf("unsupported file type: %v in %s", header.Typeflag, header.Name)
+			return fmt.Errorf("unsupported file type: %v in %q", header.Typeflag, header.Name)
 		}
 	}
 
@@ -200,7 +216,7 @@ func extractSymlinks(links []*tar.Header, destination string) error {
 
 	for _, header := range links {
 		if !safeLinkTarget(filepath.Dir(header.Name), header.Linkname) {
-			return fmt.Errorf("unsafe link in archive: %s -> %s", header.Name, header.Linkname)
+			return fmt.Errorf("unsafe link in archive: %q -> %q", header.Name, header.Linkname)
 		}
 		if err := os.Symlink(header.Linkname, filepath.Join(destination, header.Name)); err != nil {
 			return err
