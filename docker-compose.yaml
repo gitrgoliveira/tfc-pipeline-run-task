@@ -10,4 +10,4 @@ services:
     ports:
       - 80:80
     environment:
-      - TFC_RUN_TASK_HMAC_KEY=${TFC_RUN_TASK_HMAC_KEY:?set the run task HMAC key}
+      - TFC_RUN_TASK_HMAC_KEY

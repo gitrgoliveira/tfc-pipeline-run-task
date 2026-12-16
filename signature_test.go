@@ -18,32 +18,54 @@ func sign(key, body string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func TestRequestSignatureAndNames(t *testing.T) {
+func postTestRequest(t *testing.T, key, body, signature string) *httptest.ResponseRecorder {
+	t.Helper()
 	data, err := os.ReadFile("scripts/pre_plan.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(data)
 	sum := hex.EncodeToString(digest[:])
-	good := `{"stage":"test","run_id":"run-abc"}`
-	evil := `{"stage":"test","run_id":"../../home"}`
 
+	t.Setenv(hmacKeyEnv, key)
+	req := httptest.NewRequest(http.MethodPost, "/scripts/pre_plan.sh?shasum=sha256:"+sum, strings.NewReader(body))
+	req.Header.Set(signatureHeader, signature)
+	res := httptest.NewRecorder()
+	LocalHandleRequest(res, req)
+	return res
+}
+
+func TestRequestSignature(t *testing.T) {
+	good := `{"stage":"test","run_id":"run-abc"}`
 	for name, tc := range map[string]struct {
-		key, body, signature string
-		want                 int
+		key, signature string
+		want           int
 	}{
-		"signed":           {"k", good, sign("k", good), http.StatusOK},
-		"unsigned":         {"k", good, "", http.StatusUnauthorized},
-		"wrong key":        {"k", good, sign("other", good), http.StatusUnauthorized},
-		"no key set":       {"", good, sign("", good), http.StatusUnauthorized},
-		"run id traversal": {"k", evil, sign("k", evil), http.StatusBadRequest},
+		"signed":     {"k", sign("k", good), http.StatusOK},
+		"unsigned":   {"k", "", http.StatusUnauthorized},
+		"wrong key":  {"k", sign("other", good), http.StatusUnauthorized},
+		"no key set": {"", sign("", good), http.StatusUnauthorized},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(hmacKeyEnv, tc.key)
-			req := httptest.NewRequest(http.MethodPost, "/scripts/pre_plan.sh?shasum=sha256:"+sum, strings.NewReader(tc.body))
-			req.Header.Set(signatureHeader, tc.signature)
-			res := httptest.NewRecorder()
-			LocalHandleRequest(res, req)
+			res := postTestRequest(t, tc.key, good, tc.signature)
+			if res.Code != tc.want {
+				t.Errorf("status = %d, want %d: %s", res.Code, tc.want, res.Body)
+			}
+		})
+	}
+}
+
+func TestRequestNames(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		want int
+	}{
+		"valid":            {`{"stage":"test","run_id":"run-abc"}`, http.StatusOK},
+		"run id traversal": {`{"stage":"test","run_id":"../../home"}`, http.StatusBadRequest},
+		"bad stage":        {`{"stage":"../evil","run_id":"run-abc"}`, http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := postTestRequest(t, "k", tc.body, sign("k", tc.body))
 			if res.Code != tc.want {
 				t.Errorf("status = %d, want %d: %s", res.Code, tc.want, res.Body)
 			}

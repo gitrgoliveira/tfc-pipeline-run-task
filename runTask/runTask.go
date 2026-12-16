@@ -47,6 +47,7 @@ func DownloadConfigVersion(url, token, folder string) error {
 		return err
 	}
 	defer os.Remove(tarFile.Name())
+	defer tarFile.Close()
 
 	// Copy the response body to the temporary file
 	_, err = io.Copy(tarFile, resp.Body)
@@ -124,13 +125,15 @@ func extractTarGz(tarGzFile, destination string) error {
 				return err
 			}
 
-			file, err := os.Create(target)
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm())
 			if err != nil {
 				return err
 			}
-			defer file.Close()
-
-			if _, err := io.Copy(file, tarReader); err != nil {
+			if _, err := io.Copy(out, tarReader); err != nil {
+				out.Close()
+				return err
+			}
+			if err := out.Close(); err != nil {
 				return err
 			}
 

@@ -1,6 +1,14 @@
 package main
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	rt "tfc-pipeline-run-task/runTask"
+)
 
 func TestIsScriptPath(t *testing.T) {
 	for path, want := range map[string]bool{
@@ -17,5 +25,49 @@ func TestIsScriptPath(t *testing.T) {
 		if got := isScriptPath(path); got != want {
 			t.Errorf("isScriptPath(%q) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
+	runID := fmt.Sprintf("run-cleanup-%d", time.Now().UnixNano())
+	stage := "post_plan"
+	workspace := fmt.Sprintf("/tmp/%s-%s", runID, stage)
+	t.Cleanup(func() { os.RemoveAll(workspace) })
+
+	processJob(Job{
+		Payload: rt.RunTaskPayload{
+			RunID:          runID,
+			Stage:          stage,
+			AccessToken:    "secret-token",
+			PlanJsonAPIURL: "http://127.0.0.1:1",
+		},
+		Path: "scripts/pre_plan.sh",
+	})
+
+	if _, err := os.Stat(workspace); !os.IsNotExist(err) {
+		t.Fatalf("workspace %s still exists after failed job (stat err = %v)", workspace, err)
+	}
+}
+
+func TestHandlePayloadInvalidShasum(t *testing.T) {
+	payload := rt.RunTaskPayload{
+		RunID: "run-abc",
+		Stage: "test",
+	}
+	for name, shasum := range map[string]string{
+		"missing":      "",
+		"no colon":     "e72d4cbd289cae46769aa8302f9bb3f34858f60370175104bcfbe213bbadb468",
+		"wrong prefix": "sha512:e72d4cbd289cae46769aa8302f9bb3f34858f60370175104bcfbe213bbadb468",
+		"empty hash":   "sha256:",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := handlePayload(payload, "scripts/pre_plan.sh", shasum)
+			if err == nil {
+				t.Fatalf("handlePayload with shasum %q succeeded, want error", shasum)
+			}
+			if !strings.Contains(err.Error(), "?shasum=sha256:") {
+				t.Fatalf("handlePayload error = %q, want guidance containing ?shasum=sha256:", err.Error())
+			}
+		})
 	}
 }

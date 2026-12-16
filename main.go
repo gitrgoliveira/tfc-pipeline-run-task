@@ -54,8 +54,13 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 		return fmt.Errorf("ERROR: File %s does not exist", filename)
 	}
 
+	expectedHash, ok := strings.CutPrefix(shasum, "sha256:")
+	if !ok || expectedHash == "" {
+		return fmt.Errorf("ERROR: URL must include ?shasum=sha256:<hash of the script>")
+	}
+
 	// if it exists, check it matches the shasum256
-	matches, err := FileMatchesSHA256(filename, strings.Split(shasum, ":")[1])
+	matches, err := FileMatchesSHA256(filename, expectedHash)
 	if err != nil {
 		return fmt.Errorf("ERROR when calculating hash %s", err.Error())
 	}
@@ -161,107 +166,110 @@ func main() {
 
 func processJobs() {
 	for job := range jobQueue {
-		payload := job.Payload
+		processJob(job)
+	}
+}
 
-		log.Printf("Processing %s %+v\n", payload.Stage, payload.RunID)
-		// Add your job processing logic here
-		workspace := fmt.Sprintf("/tmp/%s-%s", payload.RunID, payload.Stage)
-		// Create the workspace directory
-		err := os.MkdirAll(workspace, os.ModePerm)
+func processJob(job Job) {
+	payload := job.Payload
+
+	log.Printf("Processing %s %+v\n", payload.Stage, payload.RunID)
+	// Add your job processing logic here
+	workspace := fmt.Sprintf("/tmp/%s-%s", payload.RunID, payload.Stage)
+	// Create the workspace directory
+	err := os.MkdirAll(workspace, os.ModePerm)
+	if err != nil {
+		log.Println(err.Error())
+		return
+	}
+	defer os.RemoveAll(workspace)
+
+	if payload.ConfigurationVersionDownloadURL != "" {
+		err := rt.DownloadConfigVersion(payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
 		if err != nil {
 			log.Println(err.Error())
-			continue
 		}
+	}
 
-		if payload.ConfigurationVersionDownloadURL != "" {
-			err := rt.DownloadConfigVersion(payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
-			if err != nil {
-				log.Println(err.Error())
-			}
-		}
+	// write the paylod to a file
+	payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
+	payloadFile, err := os.Create(payloadFilePath)
+	if err != nil {
+		log.Println(err.Error())
+		return
+	}
+	// Convert the payload to JSON
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		log.Println(err.Error())
+		return
+	}
 
-		// write the paylod to a file
-		payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
-		payloadFile, err := os.Create(payloadFilePath)
-		if err != nil {
-			log.Println(err.Error())
-			continue
-		}
-		// Convert the payload to JSON
-		jsonData, err := json.Marshal(payload)
+	// Write the payload to the file
+	_, err = payloadFile.Write(jsonData)
+	if err != nil {
+		log.Println(err.Error())
+		return
+	}
+	payloadFile.Close()
+
+	// Download the plan file from the url in job.Payload.PlanJsonAPIURL
+	if payload.PlanJsonAPIURL == "" {
+		log.Println("No plan file to download")
+	} else {
+		planFilePath := fmt.Sprintf("%s/plan.json", workspace)
+		err = rt.DownloadPlan(payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
 		if err != nil {
 			log.Println(err.Error())
 			return
 		}
+	}
 
-		// Write the payload to the file
-		_, err = payloadFile.Write(jsonData)
-		if err != nil {
-			log.Println(err.Error())
-			continue
-		}
-		payloadFile.Close()
+	// Run the bash script
+	results, err := RunCommands(workspace, job.Path, job.Payload)
+	if err != nil {
+		log.Println(err.Error())
+		return
+	}
 
-		// Download the plan file from the url in job.Payload.PlanJsonAPIURL
-		if payload.PlanJsonAPIURL == "" {
-			log.Println("No plan file to download")
-		} else {
-			planFilePath := fmt.Sprintf("%s/plan.json", workspace)
-			err = rt.DownloadPlan(payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
-			if err != nil {
-				log.Println(err.Error())
-				continue
-			}
-		}
+	errorFound := false
 
-		// Run the bash script
-		results, err := RunCommands(workspace, job.Path, job.Payload)
-		if err != nil {
-			log.Println(err.Error())
-			continue
-		}
-
-		errorFound := false
-
-		// Check if any result is failed
-		for _, outcome := range results {
-			if outcome.Attributes.Tags.Status != nil {
-				for _, tag := range outcome.Attributes.Tags.Status {
-					if tag.Level == "error" {
-						log.Println("Found at least one result with an error tag")
-						errorFound = true
-						break
-					}
-				}
-				if errorFound {
+	// Check if any result is failed
+	for _, outcome := range results {
+		if outcome.Attributes.Tags.Status != nil {
+			for _, tag := range outcome.Attributes.Tags.Status {
+				if tag.Level == "error" {
+					log.Println("Found at least one result with an error tag")
+					errorFound = true
 					break
 				}
 			}
-
-		}
-		var finalPayload rt.RunTaskResult
-		if errorFound {
-			log.Println("At least one command failed")
-			// Create a failed result with the results from all commands that were run.
-			finalPayload = rt.CreateFailedResult("At least one command failed", results)
-		} else {
-			log.Println("All commands passed")
-			finalPayload = rt.CreatePassedResult("All commands passed", results)
+			if errorFound {
+				break
+			}
 		}
 
-		jsonResultData, err := json.Marshal(finalPayload)
-		if err != nil {
-			log.Fatalf("Failed to marshal final payload: %v", err)
-			continue
-		}
-		// For debugging
-		log.Println("Sending Payload: ", string(jsonResultData))
-		err = rt.SendPatchRequest(payload.TaskResultCallbackURL, jsonResultData, payload.AccessToken)
-		if err != nil {
-			log.Println(err.Error())
-			continue
-		}
+	}
+	var finalPayload rt.RunTaskResult
+	if errorFound {
+		log.Println("At least one command failed")
+		// Create a failed result with the results from all commands that were run.
+		finalPayload = rt.CreateFailedResult("At least one command failed", results)
+	} else {
+		log.Println("All commands passed")
+		finalPayload = rt.CreatePassedResult("All commands passed", results)
+	}
 
-		os.RemoveAll(workspace)
+	jsonResultData, err := json.Marshal(finalPayload)
+	if err != nil {
+		log.Printf("Failed to marshal final payload: %v", err)
+		return
+	}
+	// For debugging
+	log.Println("Sending Payload: ", string(jsonResultData))
+	err = rt.SendPatchRequest(payload.TaskResultCallbackURL, jsonResultData, payload.AccessToken)
+	if err != nil {
+		log.Println(err.Error())
+		return
 	}
 }

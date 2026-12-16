@@ -67,7 +67,7 @@ If you are just experimenting in your own laptop you need to:
  * Run the same `curl` test with your external IP.
  * Create a new Run Task with the following settings:
     * HMAC key: the value of `TFC_RUN_TASK_HMAC_KEY`
-    * Endpoint URL: `http://<your_external_ip>:80/scripts/pre_plan.sh?shasum=sha256:e72d4cbd289cae46769aa8302f9bb3f34858f6`
+    * Endpoint URL: `http://<your_external_ip>:80/scripts/pre_plan.sh?shasum=sha256:e72d4cbd289cae46769aa8302f9bb3f34858f60370175104bcfbe213bbadb468`
 
 ## Note on Security
 This project does not include TLS encryption as it's a minimum requirement for production. In a real-world scenario, you should consider adding TLS encryption (like Let's Encrypt) to ensure secure communication between clients and the server.

@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func writeArchive(t *testing.T, name string) string {
+func writeArchive(t *testing.T, name string, mode int64) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "a.tar.gz")
 	f, err := os.Create(path)
@@ -22,7 +22,7 @@ func writeArchive(t *testing.T, name string) string {
 	defer gz.Close()
 	tw := tar.NewWriter(gz)
 	defer tw.Close()
-	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: 1, Typeflag: tar.TypeReg}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: 1, Typeflag: tar.TypeReg}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tw.Write([]byte("x")); err != nil {
@@ -32,7 +32,7 @@ func writeArchive(t *testing.T, name string) string {
 }
 
 func TestDownloadConfigVersion(t *testing.T) {
-	archive := writeArchive(t, "main.tf")
+	archive := writeArchive(t, "main.tf", 0o600)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, archive)
 	}))
@@ -49,16 +49,30 @@ func TestDownloadConfigVersion(t *testing.T) {
 
 func TestExtractTarGz(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "out")
-	if err := extractTarGz(writeArchive(t, "dir/ok.tf"), dest); err != nil {
+	if err := extractTarGz(writeArchive(t, "dir/ok.tf", 0o600), dest); err != nil {
 		t.Fatalf("safe entry rejected: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dest, "dir", "ok.tf")); err != nil {
 		t.Fatal(err)
 	}
-	if err := extractTarGz(writeArchive(t, "../escaped"), dest); err == nil {
+	if err := extractTarGz(writeArchive(t, "../escaped", 0o600), dest); err == nil {
 		t.Fatal("entry outside the destination was accepted")
 	}
 	if _, err := os.Stat(filepath.Join(dest, "..", "escaped")); !os.IsNotExist(err) {
 		t.Fatal("file was written outside the destination")
+	}
+}
+
+func TestExtractTarGzExecutable(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "out")
+	if err := extractTarGz(writeArchive(t, "helper.sh", 0o755), dest); err != nil {
+		t.Fatalf("extract failed: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dest, "helper.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("extracted file mode = %04o, want executable", info.Mode().Perm())
 	}
 }
