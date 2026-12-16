@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -154,8 +155,32 @@ func extractTarGz(tarGzFile, destination string) error {
 	return extractSymlinks(links, destination)
 }
 
-// extractSymlinks creates the symlinks of an archive, rejecting any that could
-// lead outside the destination, directly or through other links.
+// safeLinkTarget reports whether a symlink in dir with this target stays inside
+// the destination. ".." may only lead the target, where it climbs real
+// directories: after a name, the OS follows that name first, which may be
+// another link, so the text of the path no longer says where it ends up.
+func safeLinkTarget(dir, target string) bool {
+	if target == "" || filepath.IsAbs(target) {
+		return false
+	}
+	named := false
+	for _, part := range strings.Split(target, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if named {
+				return false
+			}
+		default:
+			named = true
+		}
+	}
+	return filepath.IsLocal(filepath.Join(dir, target))
+}
+
+// extractSymlinks creates the symlinks of an archive with their targets as
+// written, rejecting any that could lead outside the destination, directly or
+// through other links.
 func extractSymlinks(links []*tar.Header, destination string) error {
 	// Make every parent directory first, so no link is created through another one
 	for _, header := range links {
@@ -166,13 +191,10 @@ func extractSymlinks(links []*tar.Header, destination string) error {
 	}
 
 	for _, header := range links {
-		// A cleaned target has ".." only at its start, where it climbs real
-		// directories and never the target of another link
-		target := filepath.Clean(header.Linkname)
-		if filepath.IsAbs(target) || !filepath.IsLocal(filepath.Join(filepath.Dir(header.Name), target)) {
+		if !safeLinkTarget(filepath.Dir(header.Name), header.Linkname) {
 			return fmt.Errorf("unsafe link in archive: %s -> %s", header.Name, header.Linkname)
 		}
-		if err := os.Symlink(target, filepath.Join(destination, header.Name)); err != nil {
+		if err := os.Symlink(header.Linkname, filepath.Join(destination, header.Name)); err != nil {
 			return err
 		}
 	}

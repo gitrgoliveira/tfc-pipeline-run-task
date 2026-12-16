@@ -196,8 +196,8 @@ func processJob(job Job) {
 	}
 
 	workspace := fmt.Sprintf("/tmp/%s-%s", payload.RunID, payload.Stage)
-	// Create the workspace directory
-	err := os.MkdirAll(workspace, os.ModePerm)
+	// Only this user may read the workspace: it holds the access token
+	err := os.MkdirAll(workspace, 0o700)
 	if err != nil {
 		fail("Could not create the job workspace", err)
 		return
@@ -220,7 +220,7 @@ func processJob(job Job) {
 		return
 	}
 	payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
-	if err := os.WriteFile(payloadFilePath, jsonData, 0o666); err != nil {
+	if err := os.WriteFile(payloadFilePath, jsonData, 0o600); err != nil {
 		fail("Could not write the job payload", err)
 		return
 	}

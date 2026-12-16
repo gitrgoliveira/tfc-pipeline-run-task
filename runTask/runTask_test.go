@@ -110,9 +110,9 @@ func TestExtractTarGzSymlinks(t *testing.T) {
 	archive := writeEntries(t,
 		symlink("env/prod/main.tf", "../../main.tf"), // comes before its target
 		&tar.Header{Name: "main.tf", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
-		symlink("current", "env/prod"),
+		symlink("current", "env/prod/"),
+		symlink("local.tf", "./main.tf"),
 		symlink("here", "."),
-		symlink("back", "here/.."), // would leave the destination if not cleaned
 	)
 	if err := extractTarGz(archive, dest); err != nil {
 		t.Fatalf("links inside the destination rejected: %v", err)
@@ -120,16 +120,26 @@ func TestExtractTarGzSymlinks(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(dest, "current", "main.tf")); err != nil || string(data) != "x" {
 		t.Fatalf("chain of links read %q, %v", data, err)
 	}
-	if target, err := os.Readlink(filepath.Join(dest, "back")); err != nil || target != "." {
-		t.Fatalf("link target = %q, %v, want \".\"", target, err)
+	for name, want := range map[string]string{
+		"env/prod/main.tf": "../../main.tf",
+		"current":          "env/prod/",
+		"local.tf":         "./main.tf",
+		"here":             ".",
+	} {
+		if target, err := os.Readlink(filepath.Join(dest, name)); err != nil || target != want {
+			t.Fatalf("Readlink(%q) = %q, %v, want %q", name, target, err, want)
+		}
 	}
 }
 
 func TestExtractTarGzUnsafeSymlinks(t *testing.T) {
 	for name, entries := range map[string][]*tar.Header{
+		"empty target":                 {symlink("link", "")},
 		"absolute target":              {symlink("link", "/etc/passwd")},
 		"target above the destination": {symlink("dir/link", "../../outside")},
 		"climbs out after a directory": {symlink("link", "dir/../../outside")},
+		"parent after symlink to root": {symlink("here", "."), symlink("back", "here/..")},
+		"parent after symlink to dir":  {symlink("current", "env/prod"), symlink("up", "current/..")},
 		// "here/link" would sit in the destination itself, so ".." would leave it
 		"link below another link": {symlink("here", "."), symlink("here/link", "../outside")},
 	} {
