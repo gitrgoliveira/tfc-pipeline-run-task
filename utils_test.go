@@ -119,3 +119,18 @@ func TestRunCommandsReportsTimeoutAsError(t *testing.T) {
 		t.Errorf("outcome body = %q, want it to contain did not finish within", outcomes[0].Attributes.Body)
 	}
 }
+
+func TestRunCommandsSkipsBlankLines(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "script.sh")
+	if err := os.WriteFile(script, []byte("\n  \t\ntrue\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outcomes, err := RunCommands(t.TempDir(), script, rt.RunTaskPayload{})
+	if err != nil {
+		t.Fatalf("RunCommands error = %v, want nil", err)
+	}
+	if len(outcomes) != 1 || outcomes[0].Attributes.Description != "Command: true" {
+		t.Fatalf("outcomes = %+v, want only the true command", outcomes)
+	}
+}

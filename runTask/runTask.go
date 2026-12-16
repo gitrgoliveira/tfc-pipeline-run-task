@@ -150,6 +150,11 @@ func extractTarGz(tarGzFile, destination string) error {
 			return fmt.Errorf("configuration archive exceeds maximum entry count of %d", maxArchiveEntries)
 		}
 
+		// `git archive` writes one. It holds no file, and its name can be any path
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
+
 		// Reject entries that would be written outside the destination
 		if !filepath.IsLocal(header.Name) {
 			return fmt.Errorf("unsafe path in archive: %q", header.Name)
@@ -167,7 +172,7 @@ func extractTarGz(tarGzFile, destination string) error {
 				return err
 			}
 
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeGNUSparse:
 			// header.Size is all the entry can yield, sparse holes included
 			if header.Size > maxExtractedBytes-extractedBytes {
 				return fmt.Errorf("configuration archive exceeds maximum extracted size of %d bytes", maxExtractedBytes)
@@ -189,6 +194,21 @@ func extractTarGz(tarGzFile, destination string) error {
 				return err
 			}
 			if err := out.Close(); err != nil {
+				return err
+			}
+
+		case tar.TypeLink:
+			// A hard link names an earlier entry. There is no symlink to go
+			// through yet, so a local name stays inside the destination
+			if !filepath.IsLocal(header.Linkname) {
+				return fmt.Errorf("unsafe link in archive: %q -> %q", header.Name, header.Linkname)
+			}
+			err = os.MkdirAll(filepath.Dir(target), os.ModePerm)
+			if err != nil {
+				return err
+			}
+			err = os.Link(filepath.Join(destination, header.Linkname), target)
+			if err != nil {
 				return err
 			}
 

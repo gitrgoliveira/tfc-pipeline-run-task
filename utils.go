@@ -135,8 +135,10 @@ func readCommands(filePath string) ([]string, error) {
 	// Read the file line by line
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		command := scanner.Text()
-		commands = append(commands, command)
+		// A blank line is not a command
+		if command := scanner.Text(); strings.TrimSpace(command) != "" {
+			commands = append(commands, command)
+		}
 	}
 
 	if err := scanner.Err(); err != nil {

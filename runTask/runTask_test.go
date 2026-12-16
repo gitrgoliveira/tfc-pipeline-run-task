@@ -156,6 +156,36 @@ func TestExtractTarGzUnsafeSymlinks(t *testing.T) {
 	}
 }
 
+func TestExtractTarGzOtherEntryTypes(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "out")
+	archive := writeEntries(t,
+		// GNU tar names its global header with an absolute path
+		&tar.Header{Name: "/tmp/GlobalHead.1.1", Typeflag: tar.TypeXGlobalHeader, PAXRecords: map[string]string{"comment": "c"}},
+		&tar.Header{Name: "main.tf", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		&tar.Header{Name: "env/main.tf", Linkname: "./main.tf", Typeflag: tar.TypeLink},
+		&tar.Header{Name: "sparse.tf", Mode: 0o600, Typeflag: tar.TypeGNUSparse, Format: tar.FormatGNU},
+	)
+	if err := extractTarGz(archive, dest); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "env", "main.tf")); err != nil || string(data) != "x" {
+		t.Fatalf("hard link read %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "sparse.tf")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtractTarGzUnsafeHardLinks(t *testing.T) {
+	for _, target := range []string{"", "/etc/passwd", "../outside"} {
+		archive := writeEntries(t, &tar.Header{Name: "link", Linkname: target, Typeflag: tar.TypeLink})
+		err := extractTarGz(archive, filepath.Join(t.TempDir(), "out"))
+		if err == nil || !strings.Contains(err.Error(), "unsafe link") {
+			t.Errorf("hard link to %q: error = %v, want unsafe link", target, err)
+		}
+	}
+}
+
 func TestRequestsTimeOut(t *testing.T) {
 	prev := httpClient.Timeout
 	httpClient.Timeout = 50 * time.Millisecond
