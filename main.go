@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	rt "tfc-pipeline-run-task/runTask"
@@ -22,6 +23,9 @@ type Job struct {
 
 // Queue to store the jobs (JSON payloads)
 var jobQueue = make(chan Job, 200)
+
+// safeName matches values that can be used as part of a directory name.
+var safeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // isScriptPath reports whether filename stays inside the "scripts" directory.
 func isScriptPath(filename string) bool {
