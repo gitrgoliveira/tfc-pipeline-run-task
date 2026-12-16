@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,7 +18,7 @@ func TestRunCommandTimeout(t *testing.T) {
 	t.Cleanup(func() {
 		commandTimeout, commandWaitDelay = prevTimeout, prevWaitDelay
 	})
-	commandTimeout = 100 * time.Millisecond
+	commandTimeout = 500 * time.Millisecond
 	commandWaitDelay = 100 * time.Millisecond
 
 	t.Run("direct", func(t *testing.T) {
@@ -39,7 +42,7 @@ func TestRunCommandTimeout(t *testing.T) {
 
 	t.Run("child keeps output pipe open", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "slow.sh"), []byte("sleep 5\necho done\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "slow.sh"), []byte("sleep 5 &\necho $! > child.pid\nwait\necho done\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		start := time.Now()
@@ -61,6 +64,7 @@ func TestRunCommandTimeout(t *testing.T) {
 		if strings.Contains(res.Output, "done") {
 			t.Errorf("output = %q, must not contain done", res.Output)
 		}
+		waitForProcessGone(t, filepath.Join(dir, "child.pid"))
 	})
 }
 
@@ -73,7 +77,7 @@ func TestRunCommandWaitDelaySuccess(t *testing.T) {
 	commandWaitDelay = 100 * time.Millisecond
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "bg.sh"), []byte("echo ok\nsleep 5 &\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "bg.sh"), []byte("echo ok\nsleep 5 &\necho $! > child.pid\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -90,6 +94,33 @@ func TestRunCommandWaitDelaySuccess(t *testing.T) {
 	if !strings.Contains(res.Output, "ok") {
 		t.Errorf("output = %q, want it to contain ok", res.Output)
 	}
+	waitForProcessGone(t, filepath.Join(dir, "child.pid"))
+}
+
+func TestRunCommandNonZeroExitKillsChild(t *testing.T) {
+	prevTimeout, prevWaitDelay := commandTimeout, commandWaitDelay
+	t.Cleanup(func() {
+		commandTimeout, commandWaitDelay = prevTimeout, prevWaitDelay
+	})
+	commandTimeout = 2 * time.Second
+	commandWaitDelay = 100 * time.Millisecond
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "fail.sh"), []byte("sleep 5 &\necho $! > child.pid\nexit 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	res, err := runCommand(dir, "sh fail.sh")
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("runCommand took %s, want prompt return", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("runCommand error = %v, want nil", err)
+	}
+	if res == nil || res.ExitCode != 1 {
+		t.Fatalf("result = %+v, want ExitCode 1", res)
+	}
+	waitForProcessGone(t, filepath.Join(dir, "child.pid"))
 }
 
 func TestRunCommandsReportsTimeoutAsError(t *testing.T) {
@@ -132,5 +163,31 @@ func TestRunCommandsSkipsBlankLines(t *testing.T) {
 	}
 	if len(outcomes) != 1 || outcomes[0].Attributes.Description != "Command: true" {
 		t.Fatalf("outcomes = %+v, want only the true command", outcomes)
+	}
+}
+
+func waitForProcessGone(t *testing.T, pidFile string) {
+	t.Helper()
+
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("parse child pid %q: %v", string(data), err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("child process %d still alive after 2s (kill err = %v)", pid, err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

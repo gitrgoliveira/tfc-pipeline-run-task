@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	rt "tfc-pipeline-run-task/runTask"
@@ -99,7 +100,15 @@ func runCommand(workingDirectory string, command string) (*CommandResult, error)
 	cmd := exec.CommandContext(ctx, head, parts...)
 	cmd.Dir = workingDirectory
 	cmd.WaitDelay = commandWaitDelay
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	output, err := cmd.CombinedOutput()
+
+	// A command that timed out, failed or left a child holding its output may
+	// still have processes running: kill its whole process group. Process is nil
+	// when the command could not start.
+	if err != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 
 	exitCode := 0
 	// ErrWaitDelay means the command exited 0 but a child kept its output open
