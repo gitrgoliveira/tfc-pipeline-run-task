@@ -42,8 +42,7 @@ func DownloadConfigVersion(url, token, folder string) error {
 	}
 
 	// Create a temporary file to store the downloaded tar.gz file
-	tarFilePath := filepath.Join(folder, folder+".tar.gz")
-	tarFile, err := os.Create(tarFilePath)
+	tarFile, err := os.CreateTemp("", "config-*.tar.gz")
 	if err != nil {
 		return err
 	}
@@ -62,7 +61,7 @@ func DownloadConfigVersion(url, token, folder string) error {
 	}
 	log.Println("download OK")
 
-	err = extractTarGz(tarFile.Name(), "./"+folder)
+	err = extractTarGz(tarFile.Name(), folder)
 	if err != nil {
 		log.Println(err.Error())
 	} else {

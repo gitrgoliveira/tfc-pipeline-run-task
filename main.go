@@ -40,6 +40,11 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 		return fmt.Errorf("ERROR: path must be inside `scripts`")
 	}
 
+	// RunID and Stage name the workspace directory, which is removed after the job
+	if !safeName.MatchString(payload.RunID) || !safeName.MatchString(payload.Stage) {
+		return fmt.Errorf("ERROR: invalid run_id or stage")
+	}
+
 	// Check if file exists
 	if _, err := os.Stat(filename); os.IsNotExist(err) {
 		return fmt.Errorf("ERROR: File %s does not exist", filename)
@@ -91,6 +96,13 @@ func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reject requests that were not signed with the shared key
+	if !validSignature([]byte(os.Getenv(hmacKeyEnv)), body, r.Header.Get(signatureHeader)) {
+		log.Println("Rejected request with a missing or invalid signature")
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+
 	// Parse the JSON payload
 	var payload rt.RunTaskPayload
 	err = json.Unmarshal(body, &payload)
@@ -128,6 +140,10 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "serve":
+			if os.Getenv(hmacKeyEnv) == "" {
+				log.Fatalf("%s must be set to the run task HMAC key", hmacKeyEnv)
+			}
+
 			// Define the HTTP handler function
 			http.HandleFunc("/", LocalHandleRequest)
 

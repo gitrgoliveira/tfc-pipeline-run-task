@@ -27,17 +27,22 @@ These are the steps you need to follow to get this project up and running on you
 
 1. Clone this repository to your local machine.
 2. Navigate into the project directory.
-3. Run the docker compose file with: `docker compose up --build`
-4. The application should now be accessible at http://localhost.
+3. Choose a shared HMAC key and export it: `export TFC_RUN_TASK_HMAC_KEY=<your key>`
+4. Run the docker compose file with: `docker compose up --build`
+5. The application should now be accessible at http://localhost.
 
 ### Usage
 This project exposes an HTTP server on port 80. It accepts POST requests with a JSON payload that matches the RunTaskPayload struct, and then processes the payload from a job queue.
 
 The path in the url needs to match the path to an existing script along with its sha256 sum.
-To test the application is running, you can `POST` a test payload.
+Every request must be signed. The `X-TFC-Task-Signature` header carries the hex encoded HMAC-SHA512 of the request body, using the key in `TFC_RUN_TASK_HMAC_KEY`. The server does not start without that variable and rejects unsigned requests.
+
+To test the application is running, you can `POST` a signed test payload.
 
 ```bash
-$ curl -X POST "http://localhost/scripts/pre_plan.sh?shasum=sha256:e72d4cbd289cae46769aa8302f9bb3f34858f60370175104bcfbe213bbadb468" -d @test_payload.json
+$ SIG=$(openssl dgst -sha512 -hmac "$TFC_RUN_TASK_HMAC_KEY" test_payload.json | awk '{print $NF}')
+$ curl -X POST "http://localhost/scripts/pre_plan.sh?shasum=sha256:$(shasum -a 256 scripts/pre_plan.sh | cut -d' ' -f1)" \
+    -H "X-TFC-Task-Signature: $SIG" --data-binary @test_payload.json
 ```
 
 You can customize the scripts by changing the scripts in the `scripts` directory. The script names should match the ones specified in the RunTaskPayload struct.
@@ -55,12 +60,13 @@ The scripts are then run in a unique folder that contains:
 
 ### Setting up your Run Task for testing
 If you are just experimenting in your own laptop you need to:
- * Run `docker compose up --build`
- * Test with `curl -X POST "http://0.0.0.0/scripts/pre_plan.sh?shasum=sha256:e72d4cbd289cae46769aa8302f9bb3f34858f60370175104bcfbe213bbadb468" -d @test_payload.json` or similar
+ * Export `TFC_RUN_TASK_HMAC_KEY` and run `docker compose up --build`
+ * Test with the signed `curl` command from [Usage](#usage)
  * Discover your external IP address
  * Ensure  your firewall allows incoming traffic on port 80
  * Run the same `curl` test with your external IP.
  * Create a new Run Task with the following settings:
+    * HMAC key: the value of `TFC_RUN_TASK_HMAC_KEY`
     * Endpoint URL: `http://<your_external_ip>:80/scripts/pre_plan.sh?shasum=sha256:e72d4cbd289cae46769aa8302f9bb3f34858f6`
 
 ## Note on Security

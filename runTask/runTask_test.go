@@ -3,6 +3,8 @@ package runTask
 import (
 	"archive/tar"
 	"compress/gzip"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,6 +29,22 @@ func writeArchive(t *testing.T, name string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestDownloadConfigVersion(t *testing.T) {
+	archive := writeArchive(t, "main.tf")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, archive)
+	}))
+	defer server.Close()
+
+	workspace := t.TempDir()
+	if err := DownloadConfigVersion(server.URL, "token", workspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "main.tf")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestExtractTarGz(t *testing.T) {
