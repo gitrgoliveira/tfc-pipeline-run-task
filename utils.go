@@ -17,19 +17,18 @@ import (
 	rt "tfc-pipeline-run-task/runTask"
 )
 
-// Jobs run one at a time, so a command that never exits would block every later
-// one. Variables so tests can lower them.
-var (
-	commandTimeout   = 10 * time.Minute
-	commandWaitDelay = 5 * time.Second
-)
+// commandWaitDelay is how long a command's output may stay open after it exits
+// or is stopped. A variable so tests can lower it.
+var commandWaitDelay = 5 * time.Second
 
 type CommandResult struct {
 	Output   string
 	ExitCode int
 }
 
-func RunCommands(workspace string, commandsFilePath string, runTaskPayload rt.RunTaskPayload) ([]rt.RunTaskOutcome, error) {
+// RunCommands runs each line of the script in turn. ctx limits all of them
+// together: once it is done, the lines left are reported as errors, not run.
+func RunCommands(ctx context.Context, workspace string, commandsFilePath string, runTaskPayload rt.RunTaskPayload) ([]rt.RunTaskOutcome, error) {
 
 	outcomes := []rt.RunTaskOutcome{}
 
@@ -45,7 +44,7 @@ func RunCommands(workspace string, commandsFilePath string, runTaskPayload rt.Ru
 		outcome := rt.RunTaskOutcome{}
 		outcome.Type = "task-result-outcomes"
 		outcome.Attributes.OutcomeID = fmt.Sprintf("COMMAND-%d", index)
-		result, err := runCommand(workspace, command)
+		result, err := runCommand(ctx, workspace, command)
 		if err != nil {
 			log.Println("Error executing command:", err)
 			outcome.Attributes.Description = fmt.Sprintf("Error executing command: %s", err)
@@ -89,13 +88,10 @@ func RunCommands(workspace string, commandsFilePath string, runTaskPayload rt.Ru
 	return outcomes, nil
 }
 
-func runCommand(workingDirectory string, command string) (*CommandResult, error) {
+func runCommand(ctx context.Context, workingDirectory string, command string) (*CommandResult, error) {
 	parts := strings.Fields(command)
 	head := parts[0]
 	parts = parts[1:]
-
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-	defer cancel()
 
 	cmd := exec.CommandContext(ctx, head, parts...)
 	cmd.Dir = workingDirectory
@@ -114,7 +110,10 @@ func runCommand(workingDirectory string, command string) (*CommandResult, error)
 	// ErrWaitDelay means the command exited 0 but a child kept its output open
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if ctx.Err() != nil {
-			message := fmt.Sprintf("Stopped: %q did not finish within %s", command, commandTimeout)
+			message := fmt.Sprintf("Stopped: %q was still running at the job's time limit of %s", command, jobTimeout)
+			if cmd.Process == nil {
+				message = fmt.Sprintf("Not run: %q, the job's time limit of %s had passed", command, jobTimeout)
+			}
 			log.Println(message)
 			output = append(output, "\n"+message...)
 			exitCode = -1 // RunCommands reports this as an error

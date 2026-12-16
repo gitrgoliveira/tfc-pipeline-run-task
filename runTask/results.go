@@ -2,10 +2,12 @@ package runTask
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log"
 	"net/http"
+	"time"
 )
 
 func CreatePassedResult(message string, outcomes []RunTaskOutcome) RunTaskResult {
@@ -73,8 +75,16 @@ func createErrorResult(message string) RunTaskResult {
 // maxErrorBodyBytes caps how much of a rejected TFC response is logged.
 const maxErrorBodyBytes = 4 << 10
 
+// reportTimeout limits each result report. Reports are not held to the job's
+// deadline, and a job sends at most two, so this must stay short. A variable so
+// tests can lower it.
+var reportTimeout = 30 * time.Second
+
 func SendPatchRequest(url string, payload []byte, authToken string) error {
-	req, err := http.NewRequest(http.MethodPatch, url, bytes.NewBuffer(payload))
+	ctx, cancel := context.WithTimeout(context.Background(), reportTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewBuffer(payload))
 	if err != nil {
 		return redactURLError(err)
 	}

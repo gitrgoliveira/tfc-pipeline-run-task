@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"log"
@@ -52,6 +53,7 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 	defer server.Close()
 
 	processJob(Job{
+		Deadline: time.Now().Add(time.Minute),
 		Payload: rt.RunTaskPayload{
 			RunID:                 runID,
 			Stage:                 stage,
@@ -102,8 +104,9 @@ func TestProcessJobWorkspaceIsPrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	processJob(Job{
-		Payload: rt.RunTaskPayload{RunID: runID, Stage: "post_plan", TaskResultCallbackURL: server.URL},
-		Path:    script,
+		Deadline: time.Now().Add(time.Minute),
+		Payload:  rt.RunTaskPayload{RunID: runID, Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script,
 	})
 
 	for name, want := range map[string]os.FileMode{"workspace": 0o700, "payload.json": 0o600} {
@@ -141,8 +144,9 @@ func TestProcessJobIgnoresPredictablePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	processJob(Job{
-		Payload: rt.RunTaskPayload{RunID: runID, Stage: "post_plan", TaskResultCallbackURL: server.URL},
-		Path:    script,
+		Deadline: time.Now().Add(time.Minute),
+		Payload:  rt.RunTaskPayload{RunID: runID, Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script,
 	})
 
 	if !reported {
@@ -204,6 +208,7 @@ func TestProcessJobReportsFailures(t *testing.T) {
 				t.Setenv("TMPDIR", tmpDir)
 			}
 			processJob(Job{
+				Deadline: time.Now().Add(time.Minute),
 				Payload: rt.RunTaskPayload{
 					RunID:                           runID,
 					Stage:                           "post_plan",
@@ -220,6 +225,59 @@ func TestProcessJobReportsFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The time limit starts when the request arrives, not when the job leaves the queue.
+func TestHandlePayloadSetsJobDeadline(t *testing.T) {
+	data, err := os.ReadFile("scripts/pre_plan.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := time.Now()
+	payload := rt.RunTaskPayload{RunID: "run-abc", Stage: "pre_plan"}
+	if err := handlePayload(payload, "scripts/pre_plan.sh", fmt.Sprintf("sha256:%x", sha256.Sum256(data))); err != nil {
+		t.Fatal(err)
+	}
+
+	job := <-jobQueue
+	if job.Deadline.Before(before.Add(jobTimeout)) || job.Deadline.After(time.Now().Add(jobTimeout)) {
+		t.Errorf("Deadline = %s, want %s after the request", job.Deadline, jobTimeout)
+	}
+}
+
+// A job that waited past its deadline runs nothing, and still reports to TFC.
+func TestProcessJobPastDeadline(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+
+	marker := filepath.Join(dir, "ran")
+	script := filepath.Join(dir, "script.sh")
+	if err := os.WriteFile(script, []byte("touch "+marker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var report string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		report = string(body)
+	}))
+	defer server.Close()
+
+	processJob(Job{
+		Deadline: time.Now(),
+		Payload:  rt.RunTaskPayload{RunID: "run-late", Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script,
+	})
+
+	for _, want := range []string{`"status":"failed"`, "Not run:"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("callback received %q, want it to contain %s", report, want)
+		}
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the script ran after the deadline (stat err = %v)", err)
 	}
 }
 
@@ -325,6 +383,7 @@ func TestProcessJobReportsFinalPatchFailure(t *testing.T) {
 	defer server.Close()
 
 	processJob(Job{
+		Deadline: time.Now().Add(time.Minute),
 		Payload: rt.RunTaskPayload{
 			RunID:                 fmt.Sprintf("run-patch-fail-%d", time.Now().UnixNano()),
 			Stage:                 "post_plan",
@@ -374,6 +433,7 @@ func TestProcessJobDoesNotLogScriptOutput(t *testing.T) {
 	defer server.Close()
 
 	processJob(Job{
+		Deadline: time.Now().Add(time.Minute),
 		Payload: rt.RunTaskPayload{
 			RunID:                 fmt.Sprintf("run-no-log-%d", time.Now().UnixNano()),
 			Stage:                 "post_plan",

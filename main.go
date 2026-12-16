@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 type Job struct {
 	Payload rt.RunTaskPayload
 	Path    string
+	// Deadline ends the job's downloads and scripts
+	Deadline time.Time
 }
 
 // Queue to store the jobs (JSON payloads)
@@ -32,6 +35,12 @@ var safeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // maxBodyBytes caps the request body, which is read before its signature can be
 // checked. Run task payloads are only a few KB.
 const maxBodyBytes = 1 << 20
+
+// jobTimeout is how long a job's downloads and scripts may take, counted from
+// when its request arrived, so time spent in the queue is included. The access
+// token TFC sends lasts 10 minutes, and no result can be reported after that.
+// This leaves time for the report: the whole job ends within about 8 minutes.
+const jobTimeout = 7 * time.Minute
 
 // isScriptPath reports whether filename stays inside the "scripts" directory.
 func isScriptPath(filename string) bool {
@@ -88,8 +97,9 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 
 	// Create a new job with the payload and the path
 	job := Job{
-		Payload: payload,
-		Path:    filename,
+		Payload:  payload,
+		Path:     filename,
+		Deadline: time.Now().Add(jobTimeout),
 	}
 
 	// Add the job to the queue
@@ -216,8 +226,11 @@ func processJob(job Job) {
 	}
 	defer os.RemoveAll(workspace)
 
+	ctx, cancel := context.WithDeadline(context.Background(), job.Deadline)
+	defer cancel()
+
 	if payload.ConfigurationVersionDownloadURL != "" {
-		err := rt.DownloadConfigVersion(payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
+		err := rt.DownloadConfigVersion(ctx, payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
 		if err != nil {
 			// Never run the scripts against a missing or partial configuration.
 			fail("Could not download the configuration", err)
@@ -242,7 +255,7 @@ func processJob(job Job) {
 		log.Println("No plan file to download")
 	} else {
 		planFilePath := fmt.Sprintf("%s/plan.json", workspace)
-		err = rt.DownloadPlan(payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
+		err = rt.DownloadPlan(ctx, payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
 		if err != nil {
 			fail("Could not download the plan", err)
 			return
@@ -250,7 +263,7 @@ func processJob(job Job) {
 	}
 
 	// Run the bash script
-	results, err := RunCommands(workspace, job.Path, job.Payload)
+	results, err := RunCommands(ctx, workspace, job.Path, job.Payload)
 	if err != nil {
 		fail("Could not run the script", err)
 		return

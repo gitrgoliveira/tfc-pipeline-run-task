@@ -3,6 +3,7 @@ package runTask
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -52,8 +53,8 @@ func redactURLError(err error) error {
 
 // getWithToken sends a GET request with a bearer token. The caller closes the
 // body of the response it gets back.
-func getWithToken(url, token, request string) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+func getWithToken(ctx context.Context, url, token, request string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, redactURLError(err)
 	}
@@ -72,8 +73,8 @@ func getWithToken(url, token, request string) (*http.Response, error) {
 }
 
 // DownloadConfigVersion downloads a tar.gz configuration archive and extracts it into folder.
-func DownloadConfigVersion(url, token, folder string) error {
-	resp, err := getWithToken(url, token, "configuration download")
+func DownloadConfigVersion(ctx context.Context, url, token, folder string) error {
+	resp, err := getWithToken(ctx, url, token, "configuration download")
 	if err != nil {
 		return err
 	}
@@ -270,8 +271,8 @@ func extractSymlinks(links []*tar.Header, destination string) error {
 	return nil
 }
 
-func DownloadPlan(url string, authToken string, filePath string) error {
-	resp, err := getWithToken(url, authToken, "plan download")
+func DownloadPlan(ctx context.Context, url string, authToken string, filePath string) error {
+	resp, err := getWithToken(ctx, url, authToken, "plan download")
 	if err != nil {
 		return err
 	}

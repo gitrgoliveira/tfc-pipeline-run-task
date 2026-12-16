@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,17 +14,26 @@ import (
 	rt "tfc-pipeline-run-task/runTask"
 )
 
-func TestRunCommandTimeout(t *testing.T) {
-	prevTimeout, prevWaitDelay := commandTimeout, commandWaitDelay
-	t.Cleanup(func() {
-		commandTimeout, commandWaitDelay = prevTimeout, prevWaitDelay
-	})
-	commandTimeout = 500 * time.Millisecond
+// lowerWaitDelay shortens commandWaitDelay for one test.
+func lowerWaitDelay(t *testing.T) {
+	prev := commandWaitDelay
+	t.Cleanup(func() { commandWaitDelay = prev })
 	commandWaitDelay = 100 * time.Millisecond
+}
+
+// timeLimit is a context that ends after d.
+func timeLimit(t *testing.T, d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestRunCommandTimeout(t *testing.T) {
+	lowerWaitDelay(t)
 
 	t.Run("direct", func(t *testing.T) {
 		start := time.Now()
-		res, err := runCommand(t.TempDir(), "sleep 5")
+		res, err := runCommand(timeLimit(t, 500*time.Millisecond), t.TempDir(), "sleep 5")
 		if elapsed := time.Since(start); elapsed >= 2*time.Second {
 			t.Fatalf("runCommand took %s, want prompt timeout", elapsed)
 		}
@@ -33,7 +43,7 @@ func TestRunCommandTimeout(t *testing.T) {
 		if res == nil || res.ExitCode != -1 {
 			t.Fatalf("result = %+v, want ExitCode -1", res)
 		}
-		for _, want := range []string{"did not finish within", commandTimeout.String()} {
+		for _, want := range []string{"still running", jobTimeout.String()} {
 			if !strings.Contains(res.Output, want) {
 				t.Errorf("output = %q, want it to contain %q", res.Output, want)
 			}
@@ -46,7 +56,7 @@ func TestRunCommandTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		res, err := runCommand(dir, "sh slow.sh")
+		res, err := runCommand(timeLimit(t, 500*time.Millisecond), dir, "sh slow.sh")
 		if elapsed := time.Since(start); elapsed >= 2*time.Second {
 			t.Fatalf("runCommand took %s, want prompt timeout", elapsed)
 		}
@@ -56,7 +66,7 @@ func TestRunCommandTimeout(t *testing.T) {
 		if res == nil || res.ExitCode != -1 {
 			t.Fatalf("result = %+v, want ExitCode -1", res)
 		}
-		for _, want := range []string{"did not finish within", commandTimeout.String()} {
+		for _, want := range []string{"still running", jobTimeout.String()} {
 			if !strings.Contains(res.Output, want) {
 				t.Errorf("output = %q, want it to contain %q", res.Output, want)
 			}
@@ -69,19 +79,14 @@ func TestRunCommandTimeout(t *testing.T) {
 }
 
 func TestRunCommandWaitDelaySuccess(t *testing.T) {
-	prevTimeout, prevWaitDelay := commandTimeout, commandWaitDelay
-	t.Cleanup(func() {
-		commandTimeout, commandWaitDelay = prevTimeout, prevWaitDelay
-	})
-	commandTimeout = 2 * time.Second
-	commandWaitDelay = 100 * time.Millisecond
+	lowerWaitDelay(t)
 
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "bg.sh"), []byte("echo ok\nsleep 5 &\necho $! > child.pid\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	res, err := runCommand(dir, "sh bg.sh")
+	res, err := runCommand(context.Background(), dir, "sh bg.sh")
 	if elapsed := time.Since(start); elapsed >= 2*time.Second {
 		t.Fatalf("runCommand took %s, want prompt return after WaitDelay", elapsed)
 	}
@@ -98,19 +103,14 @@ func TestRunCommandWaitDelaySuccess(t *testing.T) {
 }
 
 func TestRunCommandNonZeroExitKillsChild(t *testing.T) {
-	prevTimeout, prevWaitDelay := commandTimeout, commandWaitDelay
-	t.Cleanup(func() {
-		commandTimeout, commandWaitDelay = prevTimeout, prevWaitDelay
-	})
-	commandTimeout = 2 * time.Second
-	commandWaitDelay = 100 * time.Millisecond
+	lowerWaitDelay(t)
 
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "fail.sh"), []byte("sleep 5 &\necho $! > child.pid\nexit 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	res, err := runCommand(dir, "sh fail.sh")
+	res, err := runCommand(context.Background(), dir, "sh fail.sh")
 	if elapsed := time.Since(start); elapsed >= 2*time.Second {
 		t.Fatalf("runCommand took %s, want prompt return", elapsed)
 	}
@@ -123,31 +123,33 @@ func TestRunCommandNonZeroExitKillsChild(t *testing.T) {
 	waitForProcessGone(t, filepath.Join(dir, "child.pid"))
 }
 
-func TestRunCommandsReportsTimeoutAsError(t *testing.T) {
-	prevTimeout, prevWaitDelay := commandTimeout, commandWaitDelay
-	t.Cleanup(func() {
-		commandTimeout, commandWaitDelay = prevTimeout, prevWaitDelay
-	})
-	commandTimeout = 100 * time.Millisecond
-	commandWaitDelay = 100 * time.Millisecond
+// One time limit covers the whole script, not each line.
+func TestRunCommandsShareOneTimeLimit(t *testing.T) {
+	lowerWaitDelay(t)
 
 	script := filepath.Join(t.TempDir(), "script.sh")
-	if err := os.WriteFile(script, []byte("sleep 5\n"), 0o600); err != nil {
+	if err := os.WriteFile(script, []byte("sleep 5\nsleep 5\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	outcomes, err := RunCommands(t.TempDir(), script, rt.RunTaskPayload{})
+	start := time.Now()
+	outcomes, err := RunCommands(timeLimit(t, 100*time.Millisecond), t.TempDir(), script, rt.RunTaskPayload{})
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("RunCommands took %s, want prompt timeout", elapsed)
+	}
 	if err != nil {
 		t.Fatalf("RunCommands error = %v, want nil", err)
 	}
-	if len(outcomes) != 1 {
-		t.Fatalf("outcomes = %d, want 1", len(outcomes))
+	if len(outcomes) != 2 {
+		t.Fatalf("outcomes = %d, want 2", len(outcomes))
 	}
-	if len(outcomes[0].Attributes.Tags.Status) != 1 || outcomes[0].Attributes.Tags.Status[0].Level != "error" {
-		t.Fatalf("status tags = %+v, want single error level", outcomes[0].Attributes.Tags.Status)
-	}
-	if !strings.Contains(outcomes[0].Attributes.Body, "did not finish within") {
-		t.Errorf("outcome body = %q, want it to contain did not finish within", outcomes[0].Attributes.Body)
+	for i, want := range []string{"Stopped:", "Not run:"} {
+		if tags := outcomes[i].Attributes.Tags.Status; len(tags) != 1 || tags[0].Level != "error" {
+			t.Errorf("line %d status tags = %+v, want single error level", i, tags)
+		}
+		if body := outcomes[i].Attributes.Body; !strings.Contains(body, want) {
+			t.Errorf("line %d outcome body = %q, want it to contain %q", i, body, want)
+		}
 	}
 }
 
@@ -157,7 +159,7 @@ func TestRunCommandsSkipsBlankLines(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcomes, err := RunCommands(t.TempDir(), script, rt.RunTaskPayload{})
+	outcomes, err := RunCommands(context.Background(), t.TempDir(), script, rt.RunTaskPayload{})
 	if err != nil {
 		t.Fatalf("RunCommands error = %v, want nil", err)
 	}

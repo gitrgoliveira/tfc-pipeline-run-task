@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"log"
 	"net"
@@ -60,7 +61,7 @@ func TestDownloadConfigVersion(t *testing.T) {
 	defer server.Close()
 
 	workspace := t.TempDir()
-	if err := DownloadConfigVersion(server.URL, "token", workspace); err != nil {
+	if err := DownloadConfigVersion(context.Background(), server.URL, "token", workspace); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(workspace, "main.tf")); err != nil {
@@ -75,7 +76,7 @@ func TestDownloadConfigVersionBadArchive(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if err := DownloadConfigVersion(server.URL, "token", t.TempDir()); err == nil {
+	if err := DownloadConfigVersion(context.Background(), server.URL, "token", t.TempDir()); err == nil {
 		t.Fatal("extraction failure was not returned")
 	}
 }
@@ -198,14 +199,52 @@ func TestRequestsTimeOut(t *testing.T) {
 	defer server.Close()
 	defer close(release) // runs first: Close waits for the blocked handlers
 
-	if err := DownloadPlan(server.URL, "token", filepath.Join(t.TempDir(), "plan.json")); err == nil {
+	if err := DownloadPlan(context.Background(), server.URL, "token", filepath.Join(t.TempDir(), "plan.json")); err == nil {
 		t.Error("DownloadPlan did not time out")
 	}
-	if err := DownloadConfigVersion(server.URL, "token", t.TempDir()); err == nil {
+	if err := DownloadConfigVersion(context.Background(), server.URL, "token", t.TempDir()); err == nil {
 		t.Error("DownloadConfigVersion did not time out")
 	}
 	if err := SendPatchRequest(server.URL, []byte(`{}`), "token"); err == nil {
 		t.Error("SendPatchRequest did not time out")
+	}
+}
+
+// The job's deadline cuts off a download, and each report has its own limit.
+func TestRequestDeadlines(t *testing.T) {
+	prev := reportTimeout
+	reportTimeout = 50 * time.Millisecond
+	defer func() { reportTimeout = prev }()
+
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			// Headers arrive, the body does not
+			w.(http.Flusher).Flush()
+		}
+		<-release
+	}))
+	defer server.Close()
+	defer close(release) // runs first: Close waits for the blocked handlers
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := DownloadPlan(ctx, server.URL, "token", filepath.Join(t.TempDir(), "plan.json"))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("DownloadPlan error = %v, want deadline exceeded", err)
+	}
+	err = DownloadConfigVersion(ctx, server.URL, "token", t.TempDir())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("DownloadConfigVersion error = %v, want deadline exceeded", err)
+	}
+	err = SendPatchRequest(server.URL, []byte(`{}`), "token")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("SendPatchRequest error = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Errorf("requests took %s, want them cut off", elapsed)
 	}
 }
 
@@ -216,7 +255,7 @@ func TestDownloadPlanStatus(t *testing.T) {
 	defer server.Close()
 
 	planPath := filepath.Join(t.TempDir(), "plan.json")
-	err := DownloadPlan(server.URL+"/signed-path?sig=signed-query", "token", planPath)
+	err := DownloadPlan(context.Background(), server.URL+"/signed-path?sig=signed-query", "token", planPath)
 	assertStatusError(t, err, server.URL, "plan download", "404")
 	if _, err := os.Stat(planPath); !os.IsNotExist(err) {
 		t.Fatalf("plan file should not exist after 404 (stat err = %v)", err)
@@ -229,7 +268,7 @@ func TestDownloadConfigVersionStatus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	err := DownloadConfigVersion(server.URL+"/signed-path?sig=signed-query", "token", t.TempDir())
+	err := DownloadConfigVersion(context.Background(), server.URL+"/signed-path?sig=signed-query", "token", t.TempDir())
 	assertStatusError(t, err, server.URL, "configuration download", "403")
 }
 
@@ -284,7 +323,7 @@ func TestTransportErrorsRedactSignedURL(t *testing.T) {
 
 	calls := map[string]func(target string) error{
 		"DownloadPlan": func(target string) error {
-			return DownloadPlan(target, "token", filepath.Join(t.TempDir(), "plan.json"))
+			return DownloadPlan(context.Background(), target, "token", filepath.Join(t.TempDir(), "plan.json"))
 		},
 		"SendPatchRequest": func(target string) error {
 			return SendPatchRequest(target, []byte(`{}`), "token")
@@ -360,13 +399,13 @@ func TestDownloadConfigVersionSizeLimit(t *testing.T) {
 	t.Cleanup(func() { maxArchiveBytes = prev })
 
 	maxArchiveBytes = info.Size()
-	if err := DownloadConfigVersion(server.URL, "token", t.TempDir()); err != nil {
+	if err := DownloadConfigVersion(context.Background(), server.URL, "token", t.TempDir()); err != nil {
 		t.Fatalf("archive at limit failed: %v", err)
 	}
 
 	maxArchiveBytes = info.Size() - 1
 	workspace := t.TempDir()
-	err = DownloadConfigVersion(server.URL, "token", workspace)
+	err = DownloadConfigVersion(context.Background(), server.URL, "token", workspace)
 	if err == nil {
 		t.Fatal("oversized archive was accepted")
 	}
