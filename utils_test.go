@@ -28,9 +28,9 @@ func timeLimit(t *testing.T, d time.Duration) context.Context {
 	return ctx
 }
 
+// Keep the default commandWaitDelay (5s) so a timeout that leaves a child
+// holding the output pipe open would stall past the 2s check below.
 func TestRunCommandTimeout(t *testing.T) {
-	lowerWaitDelay(t)
-
 	t.Run("direct", func(t *testing.T) {
 		start := time.Now()
 		res, err := runCommand(timeLimit(t, 500*time.Millisecond), t.TempDir(), "sleep 5")

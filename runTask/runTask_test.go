@@ -227,15 +227,16 @@ func TestRequestDeadlines(t *testing.T) {
 	defer server.Close()
 	defer close(release) // runs first: Close waits for the blocked handlers
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-
 	start := time.Now()
-	err := DownloadPlan(ctx, server.URL, "token", filepath.Join(t.TempDir(), "plan.json"))
+	planCtx, cancelPlan := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelPlan()
+	err := DownloadPlan(planCtx, server.URL, "token", filepath.Join(t.TempDir(), "plan.json"))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("DownloadPlan error = %v, want deadline exceeded", err)
 	}
-	err = DownloadConfigVersion(ctx, server.URL, "token", t.TempDir())
+	configCtx, cancelConfig := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelConfig()
+	err = DownloadConfigVersion(configCtx, server.URL, "token", t.TempDir())
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("DownloadConfigVersion error = %v, want deadline exceeded", err)
 	}
