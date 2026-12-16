@@ -188,7 +188,7 @@ func extractTarGz(tarGzFile, destination string) error {
 			if err != nil {
 				return err
 			}
-			if err := removeExistingFile(target); err != nil {
+			if err := RemoveExistingFile(target); err != nil {
 				return err
 			}
 
@@ -217,7 +217,7 @@ func extractTarGz(tarGzFile, destination string) error {
 			}
 
 			delete(pendingLinks, name)
-			if err := removeExistingFile(target); err != nil {
+			if err := RemoveExistingFile(target); err != nil {
 				return err
 			}
 			if symTarget, ok := pendingLinks[linkTarget]; ok {
@@ -235,7 +235,7 @@ func extractTarGz(tarGzFile, destination string) error {
 			}
 
 		case tar.TypeSymlink:
-			if err := removeExistingFile(target); err != nil {
+			if err := RemoveExistingFile(target); err != nil {
 				return err
 			}
 			pendingLinks[name] = header.Linkname
@@ -248,10 +248,10 @@ func extractTarGz(tarGzFile, destination string) error {
 	return extractSymlinks(pendingLinks, destination)
 }
 
-// removeExistingFile unlinks an existing non-directory entry at path so a later
-// archive entry replaces it instead of writing through a hard link or failing
-// with EEXIST.
-func removeExistingFile(path string) error {
+// RemoveExistingFile unlinks an existing non-directory entry at path so a
+// write replaces it instead of following a symlink or hard link, or failing
+// with EEXIST. Directories are left alone.
+func RemoveExistingFile(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -318,6 +318,11 @@ func DownloadPlan(ctx context.Context, url string, authToken string, filePath st
 		return err
 	}
 	defer resp.Body.Close()
+
+	// The configuration archive can ship a symlink or hard link named plan.json
+	if err := RemoveExistingFile(filePath); err != nil {
+		return err
+	}
 
 	// Create the plan file
 	planFile, err := os.Create(filePath)

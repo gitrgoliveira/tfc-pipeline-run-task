@@ -64,7 +64,7 @@ A command that exits with a code other than 0 fails the run task, and the lines 
 
 A configuration over 100 MiB compressed, 1 GiB unpacked or 100,000 entries counts as one that cannot be unpacked. The access token TFC sends lasts 10 minutes, so a job has 7 minutes from when its request arrives, including time waiting behind other jobs, to download its files and run its script. A command still running then is stopped, the lines after it are not run, and each is reported as an error. When a command is stopped or fails, the processes it started are stopped too, as are any that keep its output open after it exits. Each command's captured output is limited to its last 1 MiB, with a note at the top when earlier output was dropped.
 
-If the job queue is full (200 queued jobs), requests receive `503 Service Unavailable`. On `SIGINT` or `SIGTERM`, the server stops accepting new requests, stops the running job and reports it as failed, removes its workspace, and exits without starting further queued jobs.
+If the job queue is full (200 queued jobs), requests receive `503 Service Unavailable`. On `SIGINT` or `SIGTERM`, the server stops accepting new requests, stops the running job and reports it as failed, removes its workspace, reports each job still queued as failed without running it, and then exits. Each report can take up to 30 seconds, so allow time before a forced kill.
 
 ### Setting up your Run Task for testing
 If you are just experimenting in your own laptop you need to:

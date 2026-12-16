@@ -234,6 +234,8 @@ func main() {
 			}
 			// The running job stops its commands, reports and removes its workspace
 			<-done
+			// Report any jobs still queued so TFC does not wait for its own timeout
+			reportQueuedJobs(ctx)
 		}
 	}
 }
@@ -245,6 +247,20 @@ func processJobs(ctx context.Context) {
 		case <-ctx.Done():
 		case job := <-jobQueue:
 			processJob(ctx, job)
+		}
+	}
+}
+
+// reportQueuedJobs reports every job still left in jobQueue once shutdown has
+// stopped the worker and HTTP server. Because ctx is already canceled,
+// processJob reports the shutdown failure without running anything.
+func reportQueuedJobs(ctx context.Context) {
+	for {
+		select {
+		case job := <-jobQueue:
+			processJob(ctx, job)
+		default:
+			return
 		}
 	}
 }
@@ -295,11 +311,25 @@ func processJob(parent context.Context, job Job) {
 		return
 	}
 
+	// failDownload tells TFC when shutdown or the job's time limit stopped a
+	// download, instead of blaming TFC or the network. It checks ctx.Err(), not
+	// err, because the HTTP client's own timeout also matches DeadlineExceeded.
+	failDownload := func(what string, err error) {
+		switch ctx.Err() {
+		case context.Canceled:
+			fail("The run task server is shutting down, so the "+what+" download was stopped", err)
+		case context.DeadlineExceeded:
+			fail(fmt.Sprintf("The %s download was still running at the job's time limit of %s", what, jobTimeout), err)
+		default:
+			fail("Could not download the "+what, err)
+		}
+	}
+
 	if payload.ConfigurationVersionDownloadURL != "" {
 		err := rt.DownloadConfigVersion(ctx, payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
 		if err != nil {
 			// Never run the scripts against a missing or partial configuration.
-			fail("Could not download the configuration", err)
+			failDownload("configuration", err)
 			return
 		}
 	}
@@ -311,6 +341,11 @@ func processJob(parent context.Context, job Job) {
 		return
 	}
 	payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
+	// The configuration archive can ship a symlink or hard link named payload.json
+	if err := rt.RemoveExistingFile(payloadFilePath); err != nil {
+		fail("Could not write the job payload", err)
+		return
+	}
 	if err := os.WriteFile(payloadFilePath, jsonData, 0o600); err != nil {
 		fail("Could not write the job payload", err)
 		return
@@ -323,12 +358,12 @@ func processJob(parent context.Context, job Job) {
 		planFilePath := fmt.Sprintf("%s/plan.json", workspace)
 		err = rt.DownloadPlan(ctx, payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
 		if err != nil {
-			fail("Could not download the plan", err)
+			failDownload("plan", err)
 			return
 		}
 	}
 
-	// Run the bash script
+	// Run each line of the script as a command, without a shell
 	results, err := RunCommands(ctx, workspace, job.Path, job.Payload)
 	if err != nil {
 		fail("Could not run the script", err)

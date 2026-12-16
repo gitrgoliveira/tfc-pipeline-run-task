@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -749,5 +750,265 @@ func TestProcessJobsStopsOnCancel(t *testing.T) {
 	}
 	if len(matches) != 0 {
 		t.Errorf("workspace entries %v still exist after shutdown", matches)
+	}
+}
+
+func TestReportQueuedJobs(t *testing.T) {
+	drainJobQueue()
+	t.Cleanup(drainJobQueue)
+
+	t.Setenv("TMPDIR", t.TempDir())
+
+	scriptDir := t.TempDir()
+	marker1 := filepath.Join(scriptDir, "ran1")
+	script1 := filepath.Join(scriptDir, "script1.sh")
+	if err := os.WriteFile(script1, []byte("touch "+marker1+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker2 := filepath.Join(scriptDir, "ran2")
+	script2 := filepath.Join(scriptDir, "script2.sh")
+	if err := os.WriteFile(script2, []byte("touch "+marker2+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var reports []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reports = append(reports, string(body))
+		mu.Unlock()
+	}))
+	defer server.Close()
+
+	runPrefix := fmt.Sprintf("run-queued-%d", time.Now().UnixNano())
+	jobQueue <- Job{
+		Deadline: time.Now().Add(time.Minute),
+		Payload:  rt.RunTaskPayload{RunID: runPrefix + "-1", Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script1,
+	}
+	jobQueue <- Job{
+		Deadline: time.Now().Add(time.Minute),
+		Payload:  rt.RunTaskPayload{RunID: runPrefix + "-2", Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script2,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reportQueuedJobs(ctx)
+
+	mu.Lock()
+	gotReports := append([]string(nil), reports...)
+	mu.Unlock()
+
+	if len(gotReports) != 2 {
+		t.Fatalf("reports = %d, want 2", len(gotReports))
+	}
+	for i, report := range gotReports {
+		for _, want := range []string{`"status":"failed"`, "shutting down"} {
+			if !strings.Contains(report, want) {
+				t.Errorf("report %d = %q, want it to contain %s", i, report, want)
+			}
+		}
+	}
+	for _, marker := range []string{marker1, marker2} {
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Errorf("queued script ran after cancellation (%s stat err = %v)", marker, err)
+		}
+	}
+	if len(jobQueue) != 0 {
+		t.Errorf("jobQueue still holds %d jobs, want 0", len(jobQueue))
+	}
+}
+
+func TestProcessJobReplacesConfigLinks(t *testing.T) {
+	const (
+		wantMainTF = "resource \"null_resource\" \"x\" {}\n"
+		wantPlan   = "{\"format_version\":\"1.2\"}\n"
+	)
+
+	for _, tc := range []struct {
+		name     string
+		linkType byte
+	}{
+		{"symlink", tar.TypeSymlink},
+		{"hardlink", tar.TypeLink},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var archive bytes.Buffer
+			gz := gzip.NewWriter(&archive)
+			tw := tar.NewWriter(gz)
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     "main.tf",
+				Mode:     0o600,
+				Size:     int64(len(wantMainTF)),
+				Typeflag: tar.TypeReg,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(tw, wantMainTF); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"payload.json", "plan.json"} {
+				if err := tw.WriteHeader(&tar.Header{
+					Name:     name,
+					Linkname: "main.tf",
+					Typeflag: tc.linkType,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gz.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var report string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPatch:
+					body, _ := io.ReadAll(r.Body)
+					report = string(body)
+				case r.URL.Path == "/config":
+					w.Write(archive.Bytes())
+				case r.URL.Path == "/plan":
+					io.WriteString(w, wantPlan)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			t.Setenv("TMPDIR", t.TempDir())
+			outDir := t.TempDir()
+			script := filepath.Join(t.TempDir(), "copy.sh")
+			scriptBody := fmt.Sprintf(
+				"cp main.tf %s\ncp payload.json %s\ncp plan.json %s\n",
+				filepath.Join(outDir, "main.tf"),
+				filepath.Join(outDir, "payload.json"),
+				filepath.Join(outDir, "plan.json"),
+			)
+			if err := os.WriteFile(script, []byte(scriptBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			payload := rt.RunTaskPayload{
+				RunID:                           fmt.Sprintf("run-links-%d", time.Now().UnixNano()),
+				Stage:                           "post_plan",
+				AccessToken:                     "secret-token",
+				ConfigurationVersionDownloadURL: server.URL + "/config",
+				PlanJsonAPIURL:                  server.URL + "/plan",
+				TaskResultCallbackURL:           server.URL,
+			}
+			wantPayload, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			processJob(context.Background(), Job{
+				Deadline: time.Now().Add(time.Minute),
+				Payload:  payload,
+				Path:     script,
+			})
+
+			if !strings.Contains(report, `"status":"passed"`) {
+				t.Fatalf("report = %q, want passed", report)
+			}
+			for name, want := range map[string]string{
+				"main.tf":      wantMainTF,
+				"payload.json": string(wantPayload),
+				"plan.json":    wantPlan,
+			} {
+				got, err := os.ReadFile(filepath.Join(outDir, name))
+				if err != nil {
+					t.Fatalf("ReadFile(%s): %v", name, err)
+				}
+				if string(got) != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestProcessJobDownloadInterrupted(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		what             string
+		isConfig         bool
+		cancelOnDownload bool
+		want             string
+	}{
+		{"config shutdown", "configuration", true, true, "shutting down"},
+		{"config time limit", "configuration", true, false, "time limit"},
+		{"plan shutdown", "plan", false, true, "shutting down"},
+		{"plan time limit", "plan", false, false, "time limit"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			release := make(chan struct{})
+			var mu sync.Mutex
+			var report string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/download" {
+					if tc.cancelOnDownload {
+						cancel()
+					}
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				report = string(body)
+				mu.Unlock()
+			}))
+			defer server.Close()
+			defer close(release) // runs first: Close waits for the blocked handlers
+
+			payload := rt.RunTaskPayload{
+				RunID:                 fmt.Sprintf("run-interrupt-%d", time.Now().UnixNano()),
+				Stage:                 "post_plan",
+				TaskResultCallbackURL: server.URL + "/callback",
+			}
+			if tc.isConfig {
+				payload.ConfigurationVersionDownloadURL = server.URL + "/download"
+			} else {
+				payload.PlanJsonAPIURL = server.URL + "/download"
+			}
+
+			deadline := time.Now().Add(time.Minute)
+			if !tc.cancelOnDownload {
+				deadline = time.Now().Add(250 * time.Millisecond)
+			}
+
+			processJob(ctx, Job{
+				Deadline: deadline,
+				Payload:  payload,
+				Path:     "scripts/pre_plan.sh",
+			})
+
+			mu.Lock()
+			got := report
+			mu.Unlock()
+
+			for _, want := range []string{`"status":"failed"`, tc.want, tc.what + " download"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("report = %q, want it to contain %q", got, want)
+				}
+			}
+			if strings.Contains(got, "Could not download") {
+				t.Errorf("report = %q, must not contain \"Could not download\"", got)
+			}
+		})
 	}
 }
