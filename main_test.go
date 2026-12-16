@@ -36,10 +36,11 @@ func TestIsScriptPath(t *testing.T) {
 }
 
 func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
 	runID := fmt.Sprintf("run-cleanup-%d", time.Now().UnixNano())
 	stage := "post_plan"
-	workspace := fmt.Sprintf("/tmp/%s-%s", runID, stage)
-	t.Cleanup(func() { os.RemoveAll(workspace) })
 
 	processJob(Job{
 		Payload: rt.RunTaskPayload{
@@ -51,28 +52,38 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 		Path: "scripts/pre_plan.sh",
 	})
 
-	if _, err := os.Stat(workspace); !os.IsNotExist(err) {
-		t.Fatalf("workspace %s still exists after failed job (stat err = %v)", workspace, err)
+	matches, err := filepath.Glob(filepath.Join(tmpDir, runID+"-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("workspace entries %v still exist after failed job", matches)
 	}
 }
 
 func TestProcessJobWorkspaceIsPrivate(t *testing.T) {
+	scriptDir := t.TempDir()
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
 	runID := fmt.Sprintf("run-private-%d", time.Now().UnixNano())
-	workspace := fmt.Sprintf("/tmp/%s-post_plan", runID)
-	payloadFile := filepath.Join(workspace, "payload.json")
+	pattern := filepath.Join(tmpDir, runID+"-post_plan-*")
 
 	modes := map[string]os.FileMode{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The workspace is still there while the result is reported
-		for _, path := range []string{workspace, payloadFile} {
-			if info, err := os.Stat(path); err == nil {
-				modes[path] = info.Mode().Perm()
+		matches, _ := filepath.Glob(pattern)
+		for _, workspace := range matches {
+			for name, path := range map[string]string{"workspace": workspace, "payload.json": filepath.Join(workspace, "payload.json")} {
+				if info, err := os.Stat(path); err == nil {
+					modes[name] = info.Mode().Perm()
+				}
 			}
 		}
 	}))
 	defer server.Close()
 
-	script := filepath.Join(t.TempDir(), "script.sh")
+	script := filepath.Join(scriptDir, "script.sh")
 	if err := os.WriteFile(script, []byte("true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -81,10 +92,53 @@ func TestProcessJobWorkspaceIsPrivate(t *testing.T) {
 		Path:    script,
 	})
 
-	for path, want := range map[string]os.FileMode{workspace: 0o700, payloadFile: 0o600} {
-		if modes[path] != want {
-			t.Errorf("%s mode = %04o, want %04o", path, modes[path], want)
+	for name, want := range map[string]os.FileMode{"workspace": 0o700, "payload.json": 0o600} {
+		if modes[name] != want {
+			t.Errorf("%s mode = %04o, want %04o", name, modes[name], want)
 		}
+	}
+}
+
+func TestProcessJobIgnoresPredictablePath(t *testing.T) {
+	scriptDir := t.TempDir()
+	targetDir := t.TempDir()
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	runID := fmt.Sprintf("run-symlink-%d", time.Now().UnixNano())
+	predictable := filepath.Join(tmpDir, runID+"-post_plan")
+	if err := os.Symlink(targetDir, predictable); err != nil {
+		t.Fatal(err)
+	}
+
+	var reported bool
+	var targetEntries []os.DirEntry
+	var readErr error
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			reported = true
+			targetEntries, readErr = os.ReadDir(targetDir)
+		}
+	}))
+	defer server.Close()
+
+	script := filepath.Join(scriptDir, "script.sh")
+	if err := os.WriteFile(script, []byte("true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	processJob(Job{
+		Payload: rt.RunTaskPayload{RunID: runID, Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:    script,
+	})
+
+	if !reported {
+		t.Fatal("job did not report result")
+	}
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(targetEntries) != 0 {
+		t.Fatalf("symlink target directory was written to: %v", targetEntries)
 	}
 }
 
@@ -129,12 +183,11 @@ func TestProcessJobReportsFailures(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			report = ""
 			runID := fmt.Sprintf("run-failure-%d", time.Now().UnixNano())
+			tmpDir := t.TempDir()
 			if tc.blockWorkspace {
-				workspace := fmt.Sprintf("/tmp/%s-post_plan", runID)
-				if err := os.WriteFile(workspace, nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { os.Remove(workspace) })
+				t.Setenv("TMPDIR", filepath.Join(tmpDir, "does-not-exist"))
+			} else {
+				t.Setenv("TMPDIR", tmpDir)
 			}
 			processJob(Job{
 				Payload: rt.RunTaskPayload{

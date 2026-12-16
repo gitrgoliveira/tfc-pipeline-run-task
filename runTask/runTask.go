@@ -17,35 +17,43 @@ import (
 // blocking the job queue, and leaves time to fetch a large configuration.
 var httpClient = &http.Client{Timeout: 5 * time.Minute}
 
-// downloadTarGz downloads a tar.gz file from the specified URL and extracts its contents.
-//
-// It takes a URL as a parameter and returns an error if any error occurs during the download or extraction process.
-// The function creates a temporary file to store the downloaded tar.gz file, sends a GET request to download the file,
-// copies the response body to the temporary file, opens the downloaded tar.gz file for reading, creates a reader for
-// the gzip file, and extracts files from the tar archive. It returns nil if the process is successful.
-func DownloadConfigVersion(url, token, folder string) error {
-	// Create a new HTTP request with the provided URL
+// checkStatus rejects any answer but 200 OK. The error names the host only,
+// never the path or query, because TFC URLs can be signed.
+func checkStatus(resp *http.Response, request, nextStep string) error {
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s failed: %s answered %s, %s", request, resp.Request.URL.Host, resp.Status, nextStep)
+	}
+	return nil
+}
+
+// getWithToken sends a GET request with a bearer token. The caller closes the
+// body of the response it gets back.
+func getWithToken(url, token, request string) (*http.Response, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	// Add the token to the request header
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/vnd.api+json")
 
-	// Send the request
 	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkStatus(resp, request, "queue a new run in TFC to get a fresh token and URL"); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	return resp, nil
+}
 
+// DownloadConfigVersion downloads a tar.gz configuration archive and extracts it into folder.
+func DownloadConfigVersion(url, token, folder string) error {
+	resp, err := getWithToken(url, token, "configuration download")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-
-	// Check if the response status code is 200 OK
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("request failed with status code: %d", resp.StatusCode)
-	}
 
 	// Create a temporary file to store the downloaded tar.gz file
 	tarFile, err := os.CreateTemp("", "config-*.tar.gz")
@@ -203,23 +211,11 @@ func extractSymlinks(links []*tar.Header, destination string) error {
 }
 
 func DownloadPlan(url string, authToken string, filePath string) error {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+authToken)
-
-	resp, err := httpClient.Do(req)
+	resp, err := getWithToken(url, authToken, "plan download")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-
-	// Check if the response status code is 200 OK
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("request failed with status code: %d", resp.StatusCode)
-	}
 
 	// Create the plan file
 	planFile, err := os.Create(filePath)

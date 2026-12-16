@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -181,10 +182,46 @@ func TestDownloadPlanStatus(t *testing.T) {
 	defer server.Close()
 
 	planPath := filepath.Join(t.TempDir(), "plan.json")
-	if err := DownloadPlan(server.URL, "token", planPath); err == nil {
-		t.Fatal("DownloadPlan succeeded on 404, want error")
-	}
+	err := DownloadPlan(server.URL+"/signed-path?sig=signed-query", "token", planPath)
+	assertStatusError(t, err, server.URL, "plan download", "404")
 	if _, err := os.Stat(planPath); !os.IsNotExist(err) {
 		t.Fatalf("plan file should not exist after 404 (stat err = %v)", err)
+	}
+}
+
+func TestDownloadConfigVersionStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	err := DownloadConfigVersion(server.URL+"/signed-path?sig=signed-query", "token", t.TempDir())
+	assertStatusError(t, err, server.URL, "configuration download", "403")
+}
+
+func TestSendPatchRequestStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"errors":[{"detail":"invalid token"}]}`, http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	err := SendPatchRequest(server.URL+"/signed-path?sig=signed-query", []byte(`{}`), "token")
+	assertStatusError(t, err, server.URL, "result report", "401")
+}
+
+// assertStatusError checks that err names the request, host and status, and
+// nothing from the path or query of the URL, which can be signed.
+func assertStatusError(t *testing.T, err error, serverURL, request, status string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s succeeded on status %s, want error", request, status)
+	}
+	for _, want := range []string{request, strings.TrimPrefix(serverURL, "http://"), status} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "signed") {
+		t.Errorf("error = %q, must not contain the path or query", err)
 	}
 }

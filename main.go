@@ -49,7 +49,7 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 		return fmt.Errorf("ERROR: path must be inside `scripts`")
 	}
 
-	// RunID and Stage name the workspace directory, which is removed after the job
+	// RunID and Stage go into the name of the job's workspace directory
 	if !safeName.MatchString(payload.RunID) || !safeName.MatchString(payload.Stage) {
 		return fmt.Errorf("ERROR: invalid run_id or stage: use only letters, digits, _ and -")
 	}
@@ -195,9 +195,8 @@ func processJob(job Job) {
 		}
 	}
 
-	workspace := fmt.Sprintf("/tmp/%s-%s", payload.RunID, payload.Stage)
-	// Only this user may read the workspace: it holds the access token
-	err := os.MkdirAll(workspace, 0o700)
+	// A new directory for every job, readable only by this user: it holds the access token
+	workspace, err := os.MkdirTemp("", payload.RunID+"-"+payload.Stage+"-*")
 	if err != nil {
 		fail("Could not create the job workspace", err)
 		return

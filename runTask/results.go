@@ -80,26 +80,17 @@ func SendPatchRequest(url string, payload []byte, authToken string) error {
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
 	resp, err := httpClient.Do(req)
-	if err != nil || resp == nil {
-		return err
-	}
-
-	defer resp.Body.Close()
-	// Read the response body
-	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
+	defer resp.Body.Close()
 
-	// Convert the response body to a string
-	respBodyStr := string(respBody)
-
-	// Process the response as needed
-	if resp.StatusCode != http.StatusOK {
-		log.Println(respBodyStr)
+	if err := checkStatus(resp, "result report", "see TFC's response in this log, then queue a new run in TFC"); err != nil {
+		// The body says why TFC rejected the report
+		body, _ := io.ReadAll(resp.Body)
+		log.Printf("TFC response: %s", body)
 		return err
 	}
-
 	return nil
 }
 
