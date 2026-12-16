@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -229,5 +230,24 @@ func TestHandlePayloadInvalidShasum(t *testing.T) {
 				t.Fatalf("handlePayload error = %q, want guidance containing ?shasum=sha256:", err.Error())
 			}
 		})
+	}
+}
+
+func TestHandlePayloadDoesNotLogAccessToken(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	payload := rt.RunTaskPayload{RunID: "run-abc", Stage: "test", AccessToken: "secret-token"}
+	// The payload is logged before any check, so a rejected request is enough
+	if err := handlePayload(payload, "scripts/pre_plan.sh", ""); err == nil {
+		t.Fatal("handlePayload without a shasum succeeded, want error")
+	}
+
+	if strings.Contains(logged.String(), payload.AccessToken) {
+		t.Fatalf("log holds the access token: %s", logged.String())
+	}
+	if !strings.Contains(logged.String(), payload.RunID) {
+		t.Fatalf("log does not name the run: %s", logged.String())
 	}
 }

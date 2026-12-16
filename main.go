@@ -41,7 +41,9 @@ func isScriptPath(filename string) bool {
 func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) error {
 	log.Printf("Received filename: %s\n", filename)
 	log.Printf("Received shasum: %s\n", shasum)
-	log.Printf("Received payload: %v\n", payload)
+	// Never log the whole payload: it holds the access token. run_id and stage are
+	// quoted because they are not validated yet.
+	log.Printf("Received payload for run %q, stage %q\n", payload.RunID, payload.Stage)
 
 	// Only run files under the "scripts" directory. This must happen before the
 	// filesystem is touched.
