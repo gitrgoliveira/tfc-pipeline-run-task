@@ -58,6 +58,8 @@ The scripts are then run in a unique folder that contains:
  * The uploaded configuration version - i.e. all terraform files received by TFC/E
  * If there's a plan file, it's downloaded to a file called `plan.json`
 
+If the configuration version cannot be downloaded or unpacked, no script runs and the run task reports a failure. The server log says why.
+
 ### Setting up your Run Task for testing
 If you are just experimenting in your own laptop you need to:
  * Export `TFC_RUN_TASK_HMAC_KEY` and run `docker compose up --build`

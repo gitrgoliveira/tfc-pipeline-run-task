@@ -47,6 +47,18 @@ func TestDownloadConfigVersion(t *testing.T) {
 	}
 }
 
+func TestDownloadConfigVersionBadArchive(t *testing.T) {
+	archive := writeArchive(t, "../escaped", 0o600)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, archive)
+	}))
+	defer server.Close()
+
+	if err := DownloadConfigVersion(server.URL, "token", t.TempDir()); err == nil {
+		t.Fatal("extraction failure was not returned")
+	}
+}
+
 func TestExtractTarGz(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "out")
 	if err := extractTarGz(writeArchive(t, "dir/ok.tf", 0o600), dest); err != nil {

@@ -64,13 +64,11 @@ func DownloadConfigVersion(url, token, folder string) error {
 
 	err = extractTarGz(tarFile.Name(), folder)
 	if err != nil {
-		log.Println(err.Error())
-	} else {
-		log.Println("File extracted OK")
+		return err
 	}
+	log.Println("File extracted OK")
 
 	return nil
-
 }
 
 func extractTarGz(tarGzFile, destination string) error {

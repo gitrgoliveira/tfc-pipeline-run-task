@@ -2,6 +2,9 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -46,6 +49,35 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 
 	if _, err := os.Stat(workspace); !os.IsNotExist(err) {
 		t.Fatalf("workspace %s still exists after failed job (stat err = %v)", workspace, err)
+	}
+}
+
+func TestProcessJobReportsConfigDownloadFailure(t *testing.T) {
+	var report string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			body, _ := io.ReadAll(r.Body)
+			report = string(body)
+			return
+		}
+		io.WriteString(w, "not a tar.gz")
+	}))
+	defer server.Close()
+
+	processJob(Job{
+		Payload: rt.RunTaskPayload{
+			RunID:                           fmt.Sprintf("run-download-%d", time.Now().UnixNano()),
+			Stage:                           "post_plan",
+			ConfigurationVersionDownloadURL: server.URL,
+			TaskResultCallbackURL:           server.URL,
+		},
+		Path: "scripts/pre_plan.sh",
+	})
+
+	for _, want := range []string{`"status":"failed"`, "Could not download the configuration"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("callback received %q, want it to contain %s", report, want)
+		}
 	}
 }
 

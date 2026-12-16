@@ -27,6 +27,10 @@ var jobQueue = make(chan Job, 200)
 // safeName matches values that can be used as part of a directory name.
 var safeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
+// maxBodyBytes caps the request body, which is read before its signature can be
+// checked. Run task payloads are only a few KB.
+const maxBodyBytes = 1 << 20
+
 // isScriptPath reports whether filename stays inside the "scripts" directory.
 func isScriptPath(filename string) bool {
 	clean := filepath.Clean(filename)
@@ -99,7 +103,7 @@ func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -187,7 +191,13 @@ func processJob(job Job) {
 	if payload.ConfigurationVersionDownloadURL != "" {
 		err := rt.DownloadConfigVersion(payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
 		if err != nil {
+			// Never run the scripts against a missing or partial configuration.
+			// The details stay in the log: they can hold a signed download URL.
 			log.Println(err.Error())
+			if err := rt.SendError("Could not download the configuration, see the run task server log", payload); err != nil {
+				log.Println(err.Error())
+			}
+			return
 		}
 	}
 
