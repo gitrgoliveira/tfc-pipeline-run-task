@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -166,6 +167,103 @@ func TestRunCommandsSkipsBlankLines(t *testing.T) {
 	if len(outcomes) != 1 || outcomes[0].Attributes.Description != "Command: true" {
 		t.Fatalf("outcomes = %+v, want only the true command", outcomes)
 	}
+}
+
+// Only the end of a noisy command's output is kept, from stdout and stderr alike.
+func TestRunCommandCapsOutput(t *testing.T) {
+	dir := t.TempDir()
+	noisy := fmt.Sprintf("echo FIRST-LINE\nhead -c %d /dev/zero\necho LAST-STDOUT\necho LAST-STDERR >&2\n", maxOutputBytes)
+	if err := os.WriteFile(filepath.Join(dir, "noisy.sh"), []byte(noisy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := runCommand(context.Background(), dir, "sh noisy.sh")
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("runCommand = %+v, %v, want ExitCode 0", res, err)
+	}
+	kept, ok := strings.CutPrefix(res.Output, "[earlier output truncated]\n")
+	if !ok {
+		t.Fatalf("output starts %.60q, want the truncation marker", res.Output)
+	}
+	if len(kept) != maxOutputBytes {
+		t.Errorf("kept %d bytes, want %d", len(kept), maxOutputBytes)
+	}
+	if strings.Contains(kept, "FIRST-LINE") || !strings.HasSuffix(kept, "LAST-STDOUT\nLAST-STDERR\n") {
+		t.Errorf("kept the wrong end of the output")
+	}
+}
+
+func TestRunCommandsSkipsComments(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "script.sh")
+	content := "#!/bin/sh\n# top comment\n  # indented comment\ntrue\n# trailing comment\n"
+	if err := os.WriteFile(script, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outcomes, err := RunCommands(context.Background(), t.TempDir(), script, rt.RunTaskPayload{})
+	if err != nil {
+		t.Fatalf("RunCommands error = %v, want nil", err)
+	}
+	if len(outcomes) != 1 || outcomes[0].Attributes.Description != "Command: true" {
+		t.Fatalf("outcomes = %+v, want only the true command", outcomes)
+	}
+	if tags := outcomes[0].Attributes.Tags.Status; len(tags) != 1 || tags[0].Level != "info" {
+		t.Fatalf("status tags = %+v, want single info level", tags)
+	}
+}
+
+func TestRunCommandsCanceled(t *testing.T) {
+	lowerWaitDelay(t)
+
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	slow := "sleep 5 &\necho $! > child.pid.tmp\nmv child.pid.tmp child.pid\nwait\n"
+	if err := os.WriteFile(filepath.Join(dir, "slow.sh"), []byte(slow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "script.sh")
+	if err := os.WriteFile(script, []byte("sh slow.sh\necho second\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(pidFile); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	start := time.Now()
+	outcomes, err := RunCommands(ctx, dir, script, rt.RunTaskPayload{})
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("RunCommands took %s, want prompt cancellation", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("RunCommands error = %v, want nil", err)
+	}
+	if len(outcomes) != 2 {
+		t.Fatalf("outcomes = %d, want 2", len(outcomes))
+	}
+	for i, wantPrefix := range []string{"Stopped:", "Not run:"} {
+		if tags := outcomes[i].Attributes.Tags.Status; len(tags) != 1 || tags[0].Level != "error" {
+			t.Errorf("line %d status tags = %+v, want single error level", i, tags)
+		}
+		body := outcomes[i].Attributes.Body
+		if !strings.Contains(body, wantPrefix) || !strings.Contains(body, "shutting down") {
+			t.Errorf("line %d body = %q, want %q and shutting down", i, body, wantPrefix)
+		}
+		if strings.Contains(body, "time limit") {
+			t.Errorf("line %d body = %q, must not mention time limit", i, body)
+		}
+	}
+	waitForProcessGone(t, pidFile)
 }
 
 func waitForProcessGone(t *testing.T, pidFile string) {

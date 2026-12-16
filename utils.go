@@ -21,6 +21,33 @@ import (
 // or is stopped. A variable so tests can lower it.
 var commandWaitDelay = 5 * time.Second
 
+// maxOutputBytes is how much of each command's output is kept: its end, where the
+// errors are. TFC rejects an outcome body over 5 MB.
+const maxOutputBytes = 1 << 20
+
+// tailBuffer keeps the last maxOutputBytes written to it.
+type tailBuffer struct {
+	data      []byte
+	truncated bool
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.data = append(b.data, p...)
+	if extra := len(b.data) - maxOutputBytes; extra > 0 {
+		b.data = b.data[extra:]
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+// Bytes returns the kept output, saying so at the top if the start was dropped.
+func (b *tailBuffer) Bytes() []byte {
+	if !b.truncated {
+		return b.data
+	}
+	return append([]byte("[earlier output truncated]\n"), b.data...)
+}
+
 type CommandResult struct {
 	Output   string
 	ExitCode int
@@ -103,7 +130,12 @@ func runCommand(ctx context.Context, workingDirectory string, command string) (*
 		}
 		return err
 	}
-	output, err := cmd.CombinedOutput()
+	// The same writer for both, so their writes never run at the same time
+	combined := &tailBuffer{}
+	cmd.Stdout = combined
+	cmd.Stderr = combined
+	err := cmd.Run()
+	output := combined.Bytes()
 
 	// A command that failed or left a child holding its output without hitting a
 	// deadline may still have processes running: kill its whole process group.
@@ -116,9 +148,17 @@ func runCommand(ctx context.Context, workingDirectory string, command string) (*
 	// ErrWaitDelay means the command exited 0 but a child kept its output open
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if ctx.Err() != nil {
-			message := fmt.Sprintf("Stopped: %q was still running at the job's time limit of %s", command, jobTimeout)
-			if cmd.Process == nil {
-				message = fmt.Sprintf("Not run: %q, the job's time limit of %s had passed", command, jobTimeout)
+			var message string
+			if errors.Is(ctx.Err(), context.Canceled) {
+				message = fmt.Sprintf("Stopped: %q, the run task server is shutting down", command)
+				if cmd.Process == nil {
+					message = fmt.Sprintf("Not run: %q, the run task server is shutting down", command)
+				}
+			} else {
+				message = fmt.Sprintf("Stopped: %q was still running at the job's time limit of %s", command, jobTimeout)
+				if cmd.Process == nil {
+					message = fmt.Sprintf("Not run: %q, the job's time limit of %s had passed", command, jobTimeout)
+				}
 			}
 			log.Println(message)
 			output = append(output, "\n"+message...)
@@ -149,10 +189,13 @@ func readCommands(filePath string) ([]string, error) {
 	// Read the file line by line
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		// A blank line is not a command
-		if command := scanner.Text(); strings.TrimSpace(command) != "" {
-			commands = append(commands, command)
+		command := scanner.Text()
+		trimmed := strings.TrimSpace(command)
+		// Blank lines and comment lines (including a shebang) are not commands
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
 		}
+		commands = append(commands, command)
 	}
 
 	if err := scanner.Err(); err != nil {

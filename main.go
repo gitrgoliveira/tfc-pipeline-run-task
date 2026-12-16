@@ -9,9 +9,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	rt "tfc-pipeline-run-task/runTask"
@@ -28,6 +30,9 @@ type Job struct {
 
 // Queue to store the jobs (JSON payloads)
 var jobQueue = make(chan Job, 200)
+
+// errQueueFull is returned when the job queue cannot take another job.
+var errQueueFull = errors.New("job queue is full: queue a new run in TFC later")
 
 // safeName matches values that can be used as part of a directory name.
 var safeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -79,11 +84,17 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 	// if it exists, check it matches the shasum256
 	matches, err := FileMatchesSHA256(filename, expectedHash)
 	if err != nil {
-		return fmt.Errorf("ERROR when calculating hash %q", err.Error())
+		// The path is from the request, so quote it: leave out the unquoted copy in err
+		cause := err
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			cause = pathErr.Err
+		}
+		return fmt.Errorf("ERROR when calculating hash of %q: %v; check that the path is a readable file", filename, cause)
 	}
 	// if it doesn't, return 400 Bad Request
 	if !matches {
-		message := fmt.Sprintf("File %q does not match the checksum", filename)
+		message := fmt.Sprintf("File %q does not match the checksum: set ?shasum= in the run task URL to sha256:<the script's current sha256>", filename)
 		log.Println(message)
 		return errors.New(message)
 	}
@@ -102,10 +113,13 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 		Deadline: time.Now().Add(jobTimeout),
 	}
 
-	// Add the job to the queue
-	jobQueue <- job
-
-	return nil
+	// Add the job to the queue without blocking the HTTP handler
+	select {
+	case jobQueue <- job:
+		return nil
+	default:
+		return errQueueFull
+	}
 }
 
 func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
@@ -152,7 +166,11 @@ func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
 	err = handlePayload(payload, filename, shasum256)
 	if err != nil {
 		log.Printf("%s", err.Error())
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if errors.Is(err, errQueueFull) {
+			status = http.StatusServiceUnavailable
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 
@@ -177,9 +195,6 @@ func newServer(addr string) *http.Server {
 }
 
 func main() {
-	// Start the job processor in a separate goroutine
-	go processJobs()
-
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "serve":
@@ -190,21 +205,63 @@ func main() {
 			// Define the HTTP handler function
 			http.HandleFunc("/", LocalHandleRequest)
 
-			// Start the server on port 80
-			log.Println("Server listening on port 80...")
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
 
-			log.Fatal(newServer(":80").ListenAndServe())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				processJobs(ctx)
+			}()
+
+			// Start the server on port 80
+			server := newServer(":80")
+			go func() {
+				log.Println("Server listening on port 80...")
+				if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+					log.Fatal(err)
+				}
+			}()
+
+			<-ctx.Done()
+			// Restore default signal handling, so a second Ctrl-C kills the process
+			stop()
+			log.Println("Shutting down")
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				log.Println(err.Error())
+			}
+			// The running job stops its commands, reports and removes its workspace
+			<-done
 		}
 	}
 }
 
-func processJobs() {
-	for job := range jobQueue {
-		processJob(job)
+// processJobs runs the queued jobs one at a time until ctx is done.
+func processJobs(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case job := <-jobQueue:
+			processJob(ctx, job)
+		}
 	}
 }
 
-func processJob(job Job) {
+// hasErrorTag reports whether any command outcome carries an error status tag.
+func hasErrorTag(results []rt.RunTaskOutcome) bool {
+	for _, outcome := range results {
+		for _, tag := range outcome.Attributes.Tags.Status {
+			if tag.Level == "error" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func processJob(parent context.Context, job Job) {
 	payload := job.Payload
 
 	log.Printf("Processing %s %+v\n", payload.Stage, payload.RunID)
@@ -226,8 +283,17 @@ func processJob(job Job) {
 	}
 	defer os.RemoveAll(workspace)
 
-	ctx, cancel := context.WithDeadline(context.Background(), job.Deadline)
+	ctx, cancel := context.WithDeadline(parent, job.Deadline)
 	defer cancel()
+
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			fail(fmt.Sprintf("The job waited in the queue past its time limit of %s (queue a new run in TFC)", jobTimeout), err)
+		} else {
+			fail("The run task server is shutting down", err)
+		}
+		return
+	}
 
 	if payload.ConfigurationVersionDownloadURL != "" {
 		err := rt.DownloadConfigVersion(ctx, payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
@@ -269,26 +335,8 @@ func processJob(job Job) {
 		return
 	}
 
-	errorFound := false
-
-	// Check if any result is failed
-	for _, outcome := range results {
-		if outcome.Attributes.Tags.Status != nil {
-			for _, tag := range outcome.Attributes.Tags.Status {
-				if tag.Level == "error" {
-					log.Println("Found at least one result with an error tag")
-					errorFound = true
-					break
-				}
-			}
-			if errorFound {
-				break
-			}
-		}
-
-	}
 	var finalPayload rt.RunTaskResult
-	if errorFound {
+	if hasErrorTag(results) {
 		log.Println("At least one command failed")
 		// Create a failed result with the results from all commands that were run.
 		finalPayload = rt.CreateFailedResult("At least one command failed", results)

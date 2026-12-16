@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,7 +55,7 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	processJob(Job{
+	processJob(context.Background(), Job{
 		Deadline: time.Now().Add(time.Minute),
 		Payload: rt.RunTaskPayload{
 			RunID:                 runID,
@@ -103,7 +106,7 @@ func TestProcessJobWorkspaceIsPrivate(t *testing.T) {
 	if err := os.WriteFile(script, []byte("true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	processJob(Job{
+	processJob(context.Background(), Job{
 		Deadline: time.Now().Add(time.Minute),
 		Payload:  rt.RunTaskPayload{RunID: runID, Stage: "post_plan", TaskResultCallbackURL: server.URL},
 		Path:     script,
@@ -143,7 +146,7 @@ func TestProcessJobIgnoresPredictablePath(t *testing.T) {
 	if err := os.WriteFile(script, []byte("true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	processJob(Job{
+	processJob(context.Background(), Job{
 		Deadline: time.Now().Add(time.Minute),
 		Payload:  rt.RunTaskPayload{RunID: runID, Stage: "post_plan", TaskResultCallbackURL: server.URL},
 		Path:     script,
@@ -207,7 +210,7 @@ func TestProcessJobReportsFailures(t *testing.T) {
 			} else {
 				t.Setenv("TMPDIR", tmpDir)
 			}
-			processJob(Job{
+			processJob(context.Background(), Job{
 				Deadline: time.Now().Add(time.Minute),
 				Payload: rt.RunTaskPayload{
 					RunID:                           runID,
@@ -247,7 +250,7 @@ func TestHandlePayloadSetsJobDeadline(t *testing.T) {
 	}
 }
 
-// A job that waited past its deadline runs nothing, and still reports to TFC.
+// A job that waited past its deadline runs nothing, downloads nothing, and still reports to TFC.
 func TestProcessJobPastDeadline(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", t.TempDir())
@@ -258,26 +261,96 @@ func TestProcessJobPastDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var downloaded bool
 	var report string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/config" {
+			downloaded = true
+			http.Error(w, "unexpected download", http.StatusInternalServerError)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		report = string(body)
 	}))
 	defer server.Close()
 
-	processJob(Job{
-		Deadline: time.Now(),
-		Payload:  rt.RunTaskPayload{RunID: "run-late", Stage: "post_plan", TaskResultCallbackURL: server.URL},
-		Path:     script,
+	processJob(context.Background(), Job{
+		Deadline: time.Now().Add(-time.Second),
+		Payload: rt.RunTaskPayload{
+			RunID:                           "run-late",
+			Stage:                           "post_plan",
+			ConfigurationVersionDownloadURL: server.URL + "/config",
+			TaskResultCallbackURL:           server.URL,
+		},
+		Path: script,
 	})
 
-	for _, want := range []string{`"status":"failed"`, "Not run:"} {
+	if downloaded {
+		t.Fatal("configuration download ran after the deadline passed")
+	}
+	for _, want := range []string{`"status":"failed"`, "waited in the queue", "queue a new run in TFC"} {
 		if !strings.Contains(report, want) {
 			t.Errorf("callback received %q, want it to contain %s", report, want)
 		}
 	}
+	if strings.Contains(report, "Could not download the configuration") {
+		t.Errorf("callback received %q, must not misreport as configuration download failure", report)
+	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Errorf("the script ran after the deadline (stat err = %v)", err)
+	}
+}
+
+func TestProcessJobCanceledBeforeStart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+
+	marker := filepath.Join(dir, "ran")
+	script := filepath.Join(dir, "script.sh")
+	if err := os.WriteFile(script, []byte("touch "+marker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var downloaded bool
+	var report string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/config" {
+			downloaded = true
+			http.Error(w, "unexpected download", http.StatusInternalServerError)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		report = string(body)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	processJob(ctx, Job{
+		Deadline: time.Now().Add(time.Minute),
+		Payload: rt.RunTaskPayload{
+			RunID:                           "run-canceled",
+			Stage:                           "post_plan",
+			ConfigurationVersionDownloadURL: server.URL + "/config",
+			TaskResultCallbackURL:           server.URL,
+		},
+		Path: script,
+	})
+
+	if downloaded {
+		t.Fatal("configuration download ran after context cancellation")
+	}
+	for _, want := range []string{`"status":"failed"`, "shutting down"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("callback received %q, want it to contain %s", report, want)
+		}
+	}
+	if strings.Contains(report, "Could not download the configuration") {
+		t.Errorf("callback received %q, must not misreport as configuration download failure", report)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the script ran after cancellation (stat err = %v)", err)
 	}
 }
 
@@ -298,7 +371,7 @@ func TestProcessJobFailsOnNonZeroExit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	processJob(Job{
+	processJob(context.Background(), Job{
 		Deadline: time.Now().Add(time.Minute),
 		Payload:  rt.RunTaskPayload{RunID: "run-nonzero", Stage: "post_plan", TaskResultCallbackURL: server.URL},
 		Path:     script,
@@ -415,7 +488,7 @@ func TestProcessJobReportsFinalPatchFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	processJob(Job{
+	processJob(context.Background(), Job{
 		Deadline: time.Now().Add(time.Minute),
 		Payload: rt.RunTaskPayload{
 			RunID:                 fmt.Sprintf("run-patch-fail-%d", time.Now().UnixNano()),
@@ -465,7 +538,7 @@ func TestProcessJobDoesNotLogScriptOutput(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer server.Close()
 
-	processJob(Job{
+	processJob(context.Background(), Job{
 		Deadline: time.Now().Add(time.Minute),
 		Payload: rt.RunTaskPayload{
 			RunID:                 fmt.Sprintf("run-no-log-%d", time.Now().UnixNano()),
@@ -477,5 +550,204 @@ func TestProcessJobDoesNotLogScriptOutput(t *testing.T) {
 
 	if strings.Contains(logged.String(), "secret-script-output") {
 		t.Fatalf("log contains script output: %s", logged.String())
+	}
+}
+
+func drainJobQueue() {
+	for {
+		select {
+		case <-jobQueue:
+		default:
+			return
+		}
+	}
+}
+
+func TestLocalHandleRequestQueueFull(t *testing.T) {
+	drainJobQueue()
+	t.Cleanup(drainJobQueue)
+
+	for i := 0; i < cap(jobQueue); i++ {
+		jobQueue <- Job{}
+	}
+
+	data, err := os.ReadFile("scripts/pre_plan.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shasum := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	if err := handlePayload(rt.RunTaskPayload{RunID: "run-full", Stage: "pre_plan"}, "scripts/pre_plan.sh", shasum); !errors.Is(err, errQueueFull) {
+		t.Fatalf("handlePayload error = %v, want errQueueFull", err)
+	}
+
+	body := `{"stage":"pre_plan","run_id":"run-full"}`
+	res := postTestRequest(t, "k", body, sign("k", body))
+	if res.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d: %s", res.Code, http.StatusServiceUnavailable, res.Body)
+	}
+	if !strings.Contains(res.Body.String(), "queue a new run in TFC") {
+		t.Errorf("503 body = %q, want next-step guidance", res.Body.String())
+	}
+}
+
+func TestHasErrorTag(t *testing.T) {
+	outcomeWithLevels := func(levels ...string) rt.RunTaskOutcome {
+		var o rt.RunTaskOutcome
+		for _, level := range levels {
+			o.Attributes.Tags.Status = append(o.Attributes.Tags.Status, rt.RunTaskRichLabel{
+				Label: "Status",
+				Level: level,
+			})
+		}
+		return o
+	}
+
+	if hasErrorTag(nil) {
+		t.Error("hasErrorTag(nil) = true, want false")
+	}
+	if hasErrorTag([]rt.RunTaskOutcome{}) {
+		t.Error("hasErrorTag(empty) = true, want false")
+	}
+	if hasErrorTag([]rt.RunTaskOutcome{{}, outcomeWithLevels("info", "warning")}) {
+		t.Error("hasErrorTag(info/warning) = true, want false")
+	}
+	if !hasErrorTag([]rt.RunTaskOutcome{outcomeWithLevels("info"), outcomeWithLevels("info", "error")}) {
+		t.Error("hasErrorTag(with error) = false, want true")
+	}
+}
+
+func TestHandlePayloadHashErrors(t *testing.T) {
+	t.Run("checksum mismatch", func(t *testing.T) {
+		data, err := os.ReadFile("scripts/pre_plan.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual := fmt.Sprintf("%x", sha256.Sum256(data))
+
+		err = handlePayload(rt.RunTaskPayload{RunID: "run-abc", Stage: "test"}, "scripts/pre_plan.sh", "sha256:0000")
+		if err == nil {
+			t.Fatal("handlePayload succeeded on checksum mismatch, want error")
+		}
+		msg := err.Error()
+		for _, want := range []string{"does not match the checksum", "?shasum=", "sha256:"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error = %q, want it to contain %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, actual) {
+			t.Errorf("error = %q, must not reveal actual hash", msg)
+		}
+	})
+
+	t.Run("unreadable path", func(t *testing.T) {
+		err := handlePayload(rt.RunTaskPayload{RunID: "run-abc", Stage: "test"}, "scripts/pre_plan.sh/child", "sha256:abc")
+		if err == nil {
+			t.Fatal("handlePayload succeeded on unreadable path, want error")
+		}
+		msg := err.Error()
+		for _, want := range []string{"calculating hash", "readable file"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error = %q, want it to contain %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, `"open `) {
+			t.Errorf("error = %q, must not wrap error in Go quotes", msg)
+		}
+	})
+}
+
+func TestProcessJobsStopsOnCancel(t *testing.T) {
+	lowerWaitDelay(t)
+	drainJobQueue()
+	t.Cleanup(drainJobQueue)
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	scriptDir := t.TempDir()
+	started := filepath.Join(scriptDir, "started")
+	slow := filepath.Join(scriptDir, "slow.sh")
+	if err := os.WriteFile(slow, []byte("touch "+started+"\nsleep 5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script1 := filepath.Join(scriptDir, "script1.sh")
+	if err := os.WriteFile(script1, []byte("sh "+slow+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secondRan := filepath.Join(scriptDir, "second-ran")
+	script2 := filepath.Join(scriptDir, "script2.sh")
+	if err := os.WriteFile(script2, []byte("touch "+secondRan+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var reports []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reports = append(reports, string(body))
+		mu.Unlock()
+	}))
+	defer server.Close()
+
+	runPrefix := fmt.Sprintf("run-stop-%d", time.Now().UnixNano())
+	jobQueue <- Job{
+		Deadline: time.Now().Add(time.Minute),
+		Payload:  rt.RunTaskPayload{RunID: runPrefix + "-1", Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script1,
+	}
+	jobQueue <- Job{
+		Deadline: time.Now().Add(time.Minute),
+		Payload:  rt.RunTaskPayload{RunID: runPrefix + "-2", Stage: "post_plan", TaskResultCallbackURL: server.URL},
+		Path:     script2,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		processJobs(ctx)
+	}()
+
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			cancel()
+			t.Fatal("first job did not start in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processJobs did not stop promptly on cancel")
+	}
+
+	mu.Lock()
+	gotReports := append([]string(nil), reports...)
+	mu.Unlock()
+
+	if len(gotReports) != 1 {
+		t.Fatalf("reports = %d, want 1 (second queued job must not run)", len(gotReports))
+	}
+	if !strings.Contains(gotReports[0], "shutting down") {
+		t.Errorf("first report = %q, want shutting down message", gotReports[0])
+	}
+	if _, err := os.Stat(secondRan); !os.IsNotExist(err) {
+		t.Errorf("second job ran after cancellation (stat err = %v)", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(tmpDir, runPrefix+"-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Errorf("workspace entries %v still exist after shutdown", matches)
 	}
 }

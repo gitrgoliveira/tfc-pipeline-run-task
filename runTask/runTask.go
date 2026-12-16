@@ -132,7 +132,7 @@ func extractTarGz(tarGzFile, destination string) error {
 	tarReader := tar.NewReader(gzipReader)
 
 	// Symlinks are made last, so no file or directory is written through one
-	var links []*tar.Header
+	pendingLinks := map[string]string{}
 	entries := 0
 	var extractedBytes int64
 
@@ -162,11 +162,13 @@ func extractTarGz(tarGzFile, destination string) error {
 		}
 
 		// Extract the file to the specified destination
-		target := filepath.Join(destination, header.Name)
+		name := filepath.Clean(header.Name)
+		target := filepath.Join(destination, name)
 
 		// Check the type of entry
 		switch header.Typeflag {
 		case tar.TypeDir:
+			delete(pendingLinks, name)
 			// Create directory if it doesn't exist
 			err = os.MkdirAll(target, os.ModePerm)
 			if err != nil {
@@ -180,13 +182,17 @@ func extractTarGz(tarGzFile, destination string) error {
 			}
 			extractedBytes += header.Size
 
+			delete(pendingLinks, name)
 			// Create the file and copy contents
 			err = os.MkdirAll(filepath.Dir(target), os.ModePerm)
 			if err != nil {
 				return err
 			}
+			if err := removeExistingFile(target); err != nil {
+				return err
+			}
 
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm())
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm()|0o600)
 			if err != nil {
 				return err
 			}
@@ -204,24 +210,59 @@ func extractTarGz(tarGzFile, destination string) error {
 			if !filepath.IsLocal(header.Linkname) {
 				return fmt.Errorf("unsafe link in archive: %q -> %q", header.Name, header.Linkname)
 			}
+			linkTarget := filepath.Clean(header.Linkname)
+			// GNU tar writes a hard link to itself when a file is added twice
+			if linkTarget == name {
+				continue
+			}
+
+			delete(pendingLinks, name)
+			if err := removeExistingFile(target); err != nil {
+				return err
+			}
+			if symTarget, ok := pendingLinks[linkTarget]; ok {
+				pendingLinks[name] = symTarget
+				continue
+			}
+
 			err = os.MkdirAll(filepath.Dir(target), os.ModePerm)
 			if err != nil {
 				return err
 			}
-			err = os.Link(filepath.Join(destination, header.Linkname), target)
+			err = os.Link(filepath.Join(destination, linkTarget), target)
 			if err != nil {
 				return err
 			}
 
 		case tar.TypeSymlink:
-			links = append(links, header)
+			if err := removeExistingFile(target); err != nil {
+				return err
+			}
+			pendingLinks[name] = header.Linkname
 
 		default:
 			return fmt.Errorf("unsupported file type: %v in %q", header.Typeflag, header.Name)
 		}
 	}
 
-	return extractSymlinks(links, destination)
+	return extractSymlinks(pendingLinks, destination)
+}
+
+// removeExistingFile unlinks an existing non-directory entry at path so a later
+// archive entry replaces it instead of writing through a hard link or failing
+// with EEXIST.
+func removeExistingFile(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return nil
+	}
+	return os.Remove(path)
 }
 
 // safeLinkTarget reports whether a symlink in dir with this target stays inside
@@ -250,20 +291,20 @@ func safeLinkTarget(dir, target string) bool {
 // extractSymlinks creates the symlinks of an archive with their targets as
 // written, rejecting any that could lead outside the destination, directly or
 // through other links.
-func extractSymlinks(links []*tar.Header, destination string) error {
+func extractSymlinks(links map[string]string, destination string) error {
 	// Make every parent directory first, so no link is created through another one
-	for _, header := range links {
-		err := os.MkdirAll(filepath.Join(destination, filepath.Dir(header.Name)), os.ModePerm)
+	for name := range links {
+		err := os.MkdirAll(filepath.Join(destination, filepath.Dir(name)), os.ModePerm)
 		if err != nil {
 			return err
 		}
 	}
 
-	for _, header := range links {
-		if !safeLinkTarget(filepath.Dir(header.Name), header.Linkname) {
-			return fmt.Errorf("unsafe link in archive: %q -> %q", header.Name, header.Linkname)
+	for name, linkTarget := range links {
+		if !safeLinkTarget(filepath.Dir(name), linkTarget) {
+			return fmt.Errorf("unsafe link in archive: %q -> %q", name, linkTarget)
 		}
-		if err := os.Symlink(header.Linkname, filepath.Join(destination, header.Name)); err != nil {
+		if err := os.Symlink(linkTarget, filepath.Join(destination, name)); err != nil {
 			return err
 		}
 	}
