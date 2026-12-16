@@ -57,8 +57,8 @@ func TestRequestSignature(t *testing.T) {
 
 func TestRequestBodyLimit(t *testing.T) {
 	res := postTestRequest(t, "k", strings.Repeat("a", maxBodyBytes+1), "")
-	if res.Code != http.StatusBadRequest {
-		t.Errorf("status = %d, want %d before the signature is checked: %s", res.Code, http.StatusBadRequest, res.Body)
+	if res.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want %d before the signature is checked: %s", res.Code, http.StatusRequestEntityTooLarge, res.Body)
 	}
 }
 
