@@ -159,6 +159,11 @@ func DownloadPlan(url string, authToken string, filePath string) error {
 
 	defer resp.Body.Close()
 
+	// Do not save an error response as the plan
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("plan download failed with status code: %d", resp.StatusCode)
+	}
+
 	// Create the plan file
 	planFile, err := os.Create(filePath)
 	if err != nil {

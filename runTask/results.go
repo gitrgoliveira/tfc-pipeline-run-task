@@ -3,6 +3,7 @@ package runTask
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -98,7 +99,7 @@ func SendPatchRequest(url string, payload []byte, authToken string) error {
 	// Process the response as needed
 	if resp.StatusCode != http.StatusOK {
 		log.Println(respBodyStr)
-		return err
+		return fmt.Errorf("callback failed with status code: %d", resp.StatusCode)
 	}
 
 	return nil
