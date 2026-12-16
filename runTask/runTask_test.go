@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeArchive(t *testing.T, name string, mode int64) string {
@@ -86,5 +87,43 @@ func TestExtractTarGzExecutable(t *testing.T) {
 	}
 	if info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("extracted file mode = %04o, want executable", info.Mode().Perm())
+	}
+}
+
+func TestRequestsTimeOut(t *testing.T) {
+	prev := httpClient.Timeout
+	httpClient.Timeout = 50 * time.Millisecond
+	defer func() { httpClient.Timeout = prev }()
+
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer server.Close()
+	defer close(release) // runs first: Close waits for the blocked handlers
+
+	if err := DownloadPlan(server.URL, "token", filepath.Join(t.TempDir(), "plan.json")); err == nil {
+		t.Error("DownloadPlan did not time out")
+	}
+	if err := DownloadConfigVersion(server.URL, "token", t.TempDir()); err == nil {
+		t.Error("DownloadConfigVersion did not time out")
+	}
+	if err := SendPatchRequest(server.URL, []byte(`{}`), "token"); err == nil {
+		t.Error("SendPatchRequest did not time out")
+	}
+}
+
+func TestDownloadPlanStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := DownloadPlan(server.URL, "token", planPath); err == nil {
+		t.Fatal("DownloadPlan succeeded on 404, want error")
+	}
+	if _, err := os.Stat(planPath); !os.IsNotExist(err) {
+		t.Fatalf("plan file should not exist after 404 (stat err = %v)", err)
 	}
 }

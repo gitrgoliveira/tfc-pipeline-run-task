@@ -58,7 +58,7 @@ The scripts are then run in a unique folder that contains:
  * The uploaded configuration version - i.e. all terraform files received by TFC/E
  * If there's a plan file, it's downloaded to a file called `plan.json`
 
-If the configuration version cannot be downloaded or unpacked, no script runs and the run task reports a failure. The server log says why.
+If the configuration version or the plan cannot be downloaded, or the configuration cannot be unpacked, no script runs and the run task reports a failure. It also reports a failure when a job stops for another reason. The server log says why.
 
 ### Setting up your Run Task for testing
 If you are just experimenting in your own laptop you need to:

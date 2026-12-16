@@ -79,8 +79,7 @@ func SendPatchRequest(url string, payload []byte, authToken string) error {
 	req.Header.Set("Content-Type", "application/vnd.api+json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
-	client := http.DefaultClient
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil || resp == nil {
 		return err
 	}

@@ -51,6 +51,13 @@ func TestRequestSignature(t *testing.T) {
 			if res.Code != tc.want {
 				t.Errorf("status = %d, want %d: %s", res.Code, tc.want, res.Body)
 			}
+			if tc.want == http.StatusUnauthorized {
+				for _, want := range []string{signatureHeader, hmacKeyEnv} {
+					if !strings.Contains(res.Body.String(), want) {
+						t.Errorf("401 body = %q, want it to contain %s", res.Body.String(), want)
+					}
+				}
+			}
 		})
 	}
 }
@@ -75,6 +82,9 @@ func TestRequestNames(t *testing.T) {
 			res := postTestRequest(t, "k", tc.body, sign("k", tc.body))
 			if res.Code != tc.want {
 				t.Errorf("status = %d, want %d: %s", res.Code, tc.want, res.Body)
+			}
+			if tc.want == http.StatusBadRequest && !strings.Contains(res.Body.String(), "letters, digits, _ and -") {
+				t.Errorf("400 body = %q, want it to name the allowed characters", res.Body.String())
 			}
 		})
 	}

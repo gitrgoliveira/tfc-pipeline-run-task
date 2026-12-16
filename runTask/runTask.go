@@ -9,7 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 )
+
+// httpClient makes every call to TFC. Its timeout stops a hung connection from
+// blocking the job queue, and leaves time to fetch a large configuration.
+var httpClient = &http.Client{Timeout: 5 * time.Minute}
 
 // downloadTarGz downloads a tar.gz file from the specified URL and extracts its contents.
 //
@@ -29,7 +34,7 @@ func DownloadConfigVersion(url, token, folder string) error {
 	req.Header.Set("Content-Type", "application/vnd.api+json")
 
 	// Send the request
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 
 	if err != nil {
 		return err
@@ -151,13 +156,16 @@ func DownloadPlan(url string, authToken string, filePath string) error {
 
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
-	client := http.DefaultClient
-	resp, err := client.Do(req)
-	if err != nil || resp == nil {
+	resp, err := httpClient.Do(req)
+	if err != nil {
 		return err
 	}
-
 	defer resp.Body.Close()
+
+	// Check if the response status code is 200 OK
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("request failed with status code: %d", resp.StatusCode)
+	}
 
 	// Create the plan file
 	planFile, err := os.Create(filePath)

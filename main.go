@@ -51,7 +51,7 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 
 	// RunID and Stage name the workspace directory, which is removed after the job
 	if !safeName.MatchString(payload.RunID) || !safeName.MatchString(payload.Stage) {
-		return fmt.Errorf("ERROR: invalid run_id or stage")
+		return fmt.Errorf("ERROR: invalid run_id or stage: use only letters, digits, _ and -")
 	}
 
 	// Check if file exists
@@ -117,8 +117,9 @@ func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Reject requests that were not signed with the shared key
 	if !validSignature([]byte(os.Getenv(hmacKeyEnv)), body, r.Header.Get(signatureHeader)) {
-		log.Println("Rejected request with a missing or invalid signature")
-		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		message := fmt.Sprintf("invalid signature: check that the request has the %s header and that the run task HMAC key matches %s", signatureHeader, hmacKeyEnv)
+		log.Println("Rejected request:", message)
+		http.Error(w, message, http.StatusUnauthorized)
 		return
 	}
 
@@ -184,12 +185,21 @@ func processJob(job Job) {
 	payload := job.Payload
 
 	log.Printf("Processing %s %+v\n", payload.Stage, payload.RunID)
-	// Add your job processing logic here
+
+	// fail reports a failed run task, so TFC does not wait for a timeout. The
+	// error stays in the log: it can hold a signed download URL.
+	fail := func(message string, err error) {
+		log.Println(err.Error())
+		if err := rt.SendError(message+", see the run task server log", payload); err != nil {
+			log.Println(err.Error())
+		}
+	}
+
 	workspace := fmt.Sprintf("/tmp/%s-%s", payload.RunID, payload.Stage)
 	// Create the workspace directory
 	err := os.MkdirAll(workspace, os.ModePerm)
 	if err != nil {
-		log.Println(err.Error())
+		fail("Could not create the job workspace", err)
 		return
 	}
 	defer os.RemoveAll(workspace)
@@ -198,36 +208,22 @@ func processJob(job Job) {
 		err := rt.DownloadConfigVersion(payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
 		if err != nil {
 			// Never run the scripts against a missing or partial configuration.
-			// The details stay in the log: they can hold a signed download URL.
-			log.Println(err.Error())
-			if err := rt.SendError("Could not download the configuration, see the run task server log", payload); err != nil {
-				log.Println(err.Error())
-			}
+			fail("Could not download the configuration", err)
 			return
 		}
 	}
 
-	// write the paylod to a file
-	payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
-	payloadFile, err := os.Create(payloadFilePath)
-	if err != nil {
-		log.Println(err.Error())
-		return
-	}
-	// Convert the payload to JSON
+	// Write the payload to a file
 	jsonData, err := json.Marshal(payload)
 	if err != nil {
-		log.Println(err.Error())
+		fail("Could not prepare the job payload", err)
 		return
 	}
-
-	// Write the payload to the file
-	_, err = payloadFile.Write(jsonData)
-	if err != nil {
-		log.Println(err.Error())
+	payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
+	if err := os.WriteFile(payloadFilePath, jsonData, 0o666); err != nil {
+		fail("Could not write the job payload", err)
 		return
 	}
-	payloadFile.Close()
 
 	// Download the plan file from the url in job.Payload.PlanJsonAPIURL
 	if payload.PlanJsonAPIURL == "" {
@@ -236,7 +232,7 @@ func processJob(job Job) {
 		planFilePath := fmt.Sprintf("%s/plan.json", workspace)
 		err = rt.DownloadPlan(payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
 		if err != nil {
-			log.Println(err.Error())
+			fail("Could not download the plan", err)
 			return
 		}
 	}
@@ -244,7 +240,7 @@ func processJob(job Job) {
 	// Run the bash script
 	results, err := RunCommands(workspace, job.Path, job.Payload)
 	if err != nil {
-		log.Println(err.Error())
+		fail("Could not run the script", err)
 		return
 	}
 
@@ -278,7 +274,7 @@ func processJob(job Job) {
 
 	jsonResultData, err := json.Marshal(finalPayload)
 	if err != nil {
-		log.Printf("Failed to marshal final payload: %v", err)
+		fail("Could not prepare the task result", err)
 		return
 	}
 	// For debugging

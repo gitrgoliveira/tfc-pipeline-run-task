@@ -52,32 +52,48 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 	}
 }
 
-func TestProcessJobReportsConfigDownloadFailure(t *testing.T) {
+// A job that stops before it has results must still report back to TFC.
+func TestProcessJobReportsFailures(t *testing.T) {
 	var report string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch {
+		switch {
+		case r.Method == http.MethodPatch:
 			body, _ := io.ReadAll(r.Body)
 			report = string(body)
-			return
+		case r.URL.Path == "/plan":
+			http.NotFound(w, r)
+		default:
+			io.WriteString(w, "not a tar.gz")
 		}
-		io.WriteString(w, "not a tar.gz")
 	}))
 	defer server.Close()
 
-	processJob(Job{
-		Payload: rt.RunTaskPayload{
-			RunID:                           fmt.Sprintf("run-download-%d", time.Now().UnixNano()),
-			Stage:                           "post_plan",
-			ConfigurationVersionDownloadURL: server.URL,
-			TaskResultCallbackURL:           server.URL,
-		},
-		Path: "scripts/pre_plan.sh",
-	})
+	for name, tc := range map[string]struct {
+		configURL, planURL, script, want string
+	}{
+		"config download":   {server.URL + "/config", "", "scripts/pre_plan.sh", "Could not download the configuration"},
+		"plan download":     {"", server.URL + "/plan", "scripts/pre_plan.sh", "Could not download the plan"},
+		"unreadable script": {"", "", "scripts/does_not_exist.sh", "Could not run the script"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report = ""
+			processJob(Job{
+				Payload: rt.RunTaskPayload{
+					RunID:                           fmt.Sprintf("run-failure-%d", time.Now().UnixNano()),
+					Stage:                           "post_plan",
+					ConfigurationVersionDownloadURL: tc.configURL,
+					PlanJsonAPIURL:                  tc.planURL,
+					TaskResultCallbackURL:           server.URL,
+				},
+				Path: tc.script,
+			})
 
-	for _, want := range []string{`"status":"failed"`, "Could not download the configuration"} {
-		if !strings.Contains(report, want) {
-			t.Errorf("callback received %q, want it to contain %s", report, want)
-		}
+			for _, want := range []string{`"status":"failed"`, tc.want} {
+				if !strings.Contains(report, want) {
+					t.Errorf("callback received %q, want it to contain %s", report, want)
+				}
+			}
+		})
 	}
 }
 
