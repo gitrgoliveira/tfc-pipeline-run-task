@@ -94,6 +94,9 @@ func extractTarGz(tarGzFile, destination string) error {
 	// Create a tar reader for the gzip reader
 	tarReader := tar.NewReader(gzipReader)
 
+	// Symlinks are made last, so no file or directory is written through one
+	var links []*tar.Header
+
 	// Extract files from the tar archive
 	for {
 		header, err := tarReader.Next()
@@ -140,8 +143,37 @@ func extractTarGz(tarGzFile, destination string) error {
 				return err
 			}
 
+		case tar.TypeSymlink:
+			links = append(links, header)
+
 		default:
 			return fmt.Errorf("unsupported file type: %v in %s", header.Typeflag, header.Name)
+		}
+	}
+
+	return extractSymlinks(links, destination)
+}
+
+// extractSymlinks creates the symlinks of an archive, rejecting any that could
+// lead outside the destination, directly or through other links.
+func extractSymlinks(links []*tar.Header, destination string) error {
+	// Make every parent directory first, so no link is created through another one
+	for _, header := range links {
+		err := os.MkdirAll(filepath.Join(destination, filepath.Dir(header.Name)), os.ModePerm)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, header := range links {
+		// A cleaned target has ".." only at its start, where it climbs real
+		// directories and never the target of another link
+		target := filepath.Clean(header.Linkname)
+		if filepath.IsAbs(target) || !filepath.IsLocal(filepath.Join(filepath.Dir(header.Name), target)) {
+			return fmt.Errorf("unsafe link in archive: %s -> %s", header.Name, header.Linkname)
+		}
+		if err := os.Symlink(target, filepath.Join(destination, header.Name)); err != nil {
+			return err
 		}
 	}
 

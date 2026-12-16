@@ -13,6 +13,12 @@ import (
 
 func writeArchive(t *testing.T, name string, mode int64) string {
 	t.Helper()
+	return writeEntries(t, &tar.Header{Name: name, Mode: mode, Size: 1, Typeflag: tar.TypeReg})
+}
+
+// writeEntries writes a tar.gz with the given entries. Each regular file holds "x".
+func writeEntries(t *testing.T, headers ...*tar.Header) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "a.tar.gz")
 	f, err := os.Create(path)
 	if err != nil {
@@ -23,13 +29,22 @@ func writeArchive(t *testing.T, name string, mode int64) string {
 	defer gz.Close()
 	tw := tar.NewWriter(gz)
 	defer tw.Close()
-	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: 1, Typeflag: tar.TypeReg}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write([]byte("x")); err != nil {
-		t.Fatal(err)
+	for _, header := range headers {
+		if err := tw.WriteHeader(header); err != nil {
+			t.Fatal(err)
+		}
+		if header.Typeflag != tar.TypeReg {
+			continue
+		}
+		if _, err := tw.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return path
+}
+
+func symlink(name, target string) *tar.Header {
+	return &tar.Header{Name: name, Linkname: target, Typeflag: tar.TypeSymlink}
 }
 
 func TestDownloadConfigVersion(t *testing.T) {
@@ -87,6 +102,42 @@ func TestExtractTarGzExecutable(t *testing.T) {
 	}
 	if info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("extracted file mode = %04o, want executable", info.Mode().Perm())
+	}
+}
+
+func TestExtractTarGzSymlinks(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "out")
+	archive := writeEntries(t,
+		symlink("env/prod/main.tf", "../../main.tf"), // comes before its target
+		&tar.Header{Name: "main.tf", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg},
+		symlink("current", "env/prod"),
+		symlink("here", "."),
+		symlink("back", "here/.."), // would leave the destination if not cleaned
+	)
+	if err := extractTarGz(archive, dest); err != nil {
+		t.Fatalf("links inside the destination rejected: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "current", "main.tf")); err != nil || string(data) != "x" {
+		t.Fatalf("chain of links read %q, %v", data, err)
+	}
+	if target, err := os.Readlink(filepath.Join(dest, "back")); err != nil || target != "." {
+		t.Fatalf("link target = %q, %v, want \".\"", target, err)
+	}
+}
+
+func TestExtractTarGzUnsafeSymlinks(t *testing.T) {
+	for name, entries := range map[string][]*tar.Header{
+		"absolute target":              {symlink("link", "/etc/passwd")},
+		"target above the destination": {symlink("dir/link", "../../outside")},
+		"climbs out after a directory": {symlink("link", "dir/../../outside")},
+		// "here/link" would sit in the destination itself, so ".." would leave it
+		"link below another link": {symlink("here", "."), symlink("here/link", "../outside")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := extractTarGz(writeEntries(t, entries...), filepath.Join(t.TempDir(), "out")); err == nil {
+				t.Fatal("unsafe link was accepted")
+			}
+		})
 	}
 }
 
