@@ -47,7 +47,7 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 
 	runID := fmt.Sprintf("run-cleanup-%d", time.Now().UnixNano())
 	stage := "post_plan"
-	pattern := filepath.Join(tmpDir, runID+"-*")
+	pattern := filepath.Join(tmpDir, "job-*")
 
 	var created []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +87,7 @@ func TestProcessJobWorkspaceIsPrivate(t *testing.T) {
 	t.Setenv("TMPDIR", tmpDir)
 
 	runID := fmt.Sprintf("run-private-%d", time.Now().UnixNano())
-	pattern := filepath.Join(tmpDir, runID+"-post_plan-*")
+	pattern := filepath.Join(tmpDir, "job-*")
 
 	modes := map[string]os.FileMode{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -744,7 +744,7 @@ func TestProcessJobsStopsOnCancel(t *testing.T) {
 	if _, err := os.Stat(secondRan); !os.IsNotExist(err) {
 		t.Errorf("second job ran after cancellation (stat err = %v)", err)
 	}
-	matches, err := filepath.Glob(filepath.Join(tmpDir, runPrefix+"-*"))
+	matches, err := filepath.Glob(filepath.Join(tmpDir, "job-*"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1010,5 +1010,48 @@ func TestProcessJobDownloadInterrupted(t *testing.T) {
 				t.Errorf("report = %q, must not contain \"Could not download\"", got)
 			}
 		})
+	}
+}
+
+func TestCheckTFCURL(t *testing.T) {
+	cases := map[string]struct {
+		host, url string
+		ok        bool
+	}{
+		"empty":            {"", "", true},
+		"default host":     {"", "https://app.terraform.io/api/v2/runs/run-1/plan", true},
+		"host case":        {"", "https://APP.terraform.io/x", true},
+		"other host":       {"", "https://example.com/x", false},
+		"look-alike host":  {"", "https://app.terraform.io.example.com/x", false},
+		"user info":        {"", "https://app.terraform.io@example.com/x", false},
+		"plain http":       {"", "http://app.terraform.io/x", false},
+		"no scheme":        {"", "app.terraform.io/x", false},
+		"enterprise host":  {"tfe.example.com", "https://tfe.example.com/x", true},
+		"default when set": {"tfe.example.com", "https://app.terraform.io/x", false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(hostEnv, tc.host)
+			err := checkTFCURL("field", tc.url)
+			if (err == nil) != tc.ok {
+				t.Fatalf("checkTFCURL(%q) = %v, want ok=%v", tc.url, err, tc.ok)
+			}
+			if err != nil && strings.Contains(err.Error(), tc.url) {
+				t.Errorf("error repeats the URL: %v", err)
+			}
+		})
+	}
+}
+
+func TestHandlePayloadRejectsOtherHosts(t *testing.T) {
+	for field, payload := range map[string]rt.RunTaskPayload{
+		"configuration_version_download_url": {RunID: "run-abc", Stage: "test", ConfigurationVersionDownloadURL: "https://example.com/x"},
+		"plan_json_api_url":                  {RunID: "run-abc", Stage: "test", PlanJsonAPIURL: "https://example.com/x"},
+		"task_result_callback_url":           {RunID: "run-abc", Stage: "test", TaskResultCallbackURL: "https://example.com/x"},
+	} {
+		err := handlePayload(payload, "scripts/pre_plan.sh", "sha256:0000")
+		if err == nil || !strings.Contains(err.Error(), field) {
+			t.Errorf("handlePayload with a bad %s = %v, want an error naming it", field, err)
+		}
 	}
 }

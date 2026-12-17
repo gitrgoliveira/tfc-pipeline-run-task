@@ -11,5 +11,6 @@ services:
       - 80:80
     environment:
       - TFC_RUN_TASK_HMAC_KEY
+      - TFC_RUN_TASK_HOST
     # Reporting the running job and queued jobs can take longer than Docker's 10s default
     stop_grace_period: 1m
