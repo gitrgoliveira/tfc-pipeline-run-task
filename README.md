@@ -37,7 +37,7 @@ This project exposes an HTTP server on port 80. It accepts POST requests with a 
 The path in the url needs to match the path to an existing script along with its sha256 sum.
 Every request must be signed. The `X-TFC-Task-Signature` header carries the hex encoded HMAC-SHA512 of the request body, using the key in `TFC_RUN_TASK_HMAC_KEY`. The server does not start without that variable and rejects unsigned requests.
 
-The download and result URLs in a request must be `https` URLs on `app.terraform.io`; other requests get `400`. For Terraform Enterprise, set `TFC_RUN_TASK_HOST` to its host name.
+The download and result URLs in a request must be `https` URLs on `app.terraform.io`; other requests get `400`. For Terraform Enterprise, set `TFC_RUN_TASK_HOST` to its host name. The service also checks each address before it calls it.
 
 To test the application is running, you can `POST` a signed test payload.
 

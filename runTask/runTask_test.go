@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,7 +59,7 @@ func symlink(name, target string) *tar.Header {
 
 func TestDownloadConfigVersion(t *testing.T) {
 	archive := writeArchive(t, "main.tf", 0o600)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, archive)
 	}))
 	defer server.Close()
@@ -74,7 +75,7 @@ func TestDownloadConfigVersion(t *testing.T) {
 
 func TestDownloadConfigVersionBadArchive(t *testing.T) {
 	archive := writeArchive(t, "../escaped", 0o600)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, archive)
 	}))
 	defer server.Close()
@@ -196,7 +197,7 @@ func TestRequestsTimeOut(t *testing.T) {
 	defer func() { httpClient.Timeout = prev }()
 
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-release
 	}))
 	defer server.Close()
@@ -220,7 +221,7 @@ func TestRequestDeadlines(t *testing.T) {
 	defer func() { reportTimeout = prev }()
 
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			// Headers arrive, the body does not
 			w.(http.Flusher).Flush()
@@ -253,7 +254,7 @@ func TestRequestDeadlines(t *testing.T) {
 }
 
 func TestDownloadPlanStatus(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}))
 	defer server.Close()
@@ -267,7 +268,7 @@ func TestDownloadPlanStatus(t *testing.T) {
 }
 
 func TestDownloadConfigVersionStatus(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expired", http.StatusForbidden)
 	}))
 	defer server.Close()
@@ -283,7 +284,7 @@ func TestSendPatchRequestStatus(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(prev) })
 
 	wantBody := `{"errors":[{"detail":"invalid token"}]}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, wantBody+strings.Repeat("x", maxErrorBodyBytes)+"tail-beyond-limit", http.StatusUnauthorized)
 	}))
 	defer server.Close()
@@ -305,7 +306,7 @@ func assertStatusError(t *testing.T, err error, serverURL, request, status strin
 	if err == nil {
 		t.Fatalf("%s succeeded on status %s, want error", request, status)
 	}
-	for _, want := range []string{request, strings.TrimPrefix(serverURL, "http://"), status} {
+	for _, want := range []string{request, strings.TrimPrefix(serverURL, "https://"), status} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
@@ -316,14 +317,15 @@ func assertStatusError(t *testing.T, err error, serverURL, request, status strin
 }
 
 func TestTransportErrorsRedactSignedURL(t *testing.T) {
-	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closed := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	closed.Close()
-	closedHost := strings.TrimPrefix(closed.URL, "http://")
+	closedHost := strings.TrimPrefix(closed.URL, "https://")
 
-	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirect := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, closed.URL+"/redirect-secret?sig=redirect-query", http.StatusTemporaryRedirect)
 	}))
 	defer redirect.Close()
+	redirectHost := strings.TrimPrefix(redirect.URL, "https://")
 
 	calls := map[string]func(target string) error{
 		"DownloadPlan": func(target string) error {
@@ -336,6 +338,7 @@ func TestTransportErrorsRedactSignedURL(t *testing.T) {
 
 	for name, call := range calls {
 		t.Run(name+"/closed", func(t *testing.T) {
+			t.Setenv(HostEnv, closedHost)
 			err := call(closed.URL + "/signed-path?sig=signed-query")
 			if err == nil {
 				t.Fatalf("%s to closed server succeeded, want error", name)
@@ -355,6 +358,7 @@ func TestTransportErrorsRedactSignedURL(t *testing.T) {
 		})
 
 		t.Run(name+"/redirect", func(t *testing.T) {
+			t.Setenv(HostEnv, redirectHost)
 			err := call(redirect.URL + "/signed-path?sig=signed-query")
 			if err == nil {
 				t.Fatalf("%s redirecting to closed server succeeded, want error", name)
@@ -374,6 +378,7 @@ func TestTransportErrorsRedactSignedURL(t *testing.T) {
 		})
 
 		t.Run(name+"/invalid-url", func(t *testing.T) {
+			t.Setenv(HostEnv, closedHost)
 			err := call(closed.URL + "/signed-path?sig=signed-query\n")
 			if err == nil {
 				t.Fatalf("%s with invalid URL succeeded, want error", name)
@@ -394,7 +399,7 @@ func TestDownloadConfigVersionSizeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, archive)
 	}))
 	defer server.Close()
@@ -621,7 +626,7 @@ func TestSendPatchRequestRetries(t *testing.T) {
 		var attempts atomic.Int32
 		var mu sync.Mutex
 		var bodies []string
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := attempts.Add(1)
 			body, _ := io.ReadAll(r.Body)
 			mu.Lock()
@@ -660,7 +665,7 @@ func TestSendPatchRequestRetries(t *testing.T) {
 		defer func() { reportRetryDelay = prevDelay }()
 
 		var attempts atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			attempts.Add(1)
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		}))
@@ -679,7 +684,7 @@ func TestSendPatchRequestRetries(t *testing.T) {
 		defer func() { reportRetryDelay = prevDelay }()
 
 		var attempts atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if attempts.Add(1) == 1 {
 				hj, ok := w.(http.Hijacker)
 				if !ok {
@@ -711,7 +716,7 @@ func TestSendPatchRequestRetries(t *testing.T) {
 
 		for _, code := range []int{http.StatusBadRequest, http.StatusNoContent} {
 			var attempts atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				attempts.Add(1)
 				w.WriteHeader(code)
 			}))
@@ -737,7 +742,7 @@ func TestSendPatchRequestRetries(t *testing.T) {
 		}()
 
 		var attempts atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			attempts.Add(1)
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		}))
@@ -758,4 +763,72 @@ func TestSendPatchRequestRetries(t *testing.T) {
 			t.Errorf("error = %q, must not contain path or query", err)
 		}
 	})
+}
+
+// newTestServer starts a TLS test server, trusts its certificate for the
+// default HTTP transport and makes it the one host the service may call.
+func newTestServer(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	s := httptest.NewTLSServer(h)
+	t.Cleanup(s.Close)
+	prev := http.DefaultTransport
+	http.DefaultTransport = s.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = prev })
+	u, err := url.Parse(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(HostEnv, u.Host)
+	return s
+}
+
+func TestCheckURL(t *testing.T) {
+	cases := map[string]struct {
+		host, url string
+		ok        bool
+	}{
+		"empty":            {"", "", true},
+		"default host":     {"", "https://app.terraform.io/api/v2/runs/run-1/plan", true},
+		"host case":        {"", "https://APP.terraform.io/x", true},
+		"other host":       {"", "https://example.com/x", false},
+		"look-alike host":  {"", "https://app.terraform.io.example.com/x", false},
+		"user info":        {"", "https://app.terraform.io@example.com/x", false},
+		"plain http":       {"", "http://app.terraform.io/x", false},
+		"no scheme":        {"", "app.terraform.io/x", false},
+		"enterprise host":  {"tfe.example.com", "https://tfe.example.com/x", true},
+		"default when set": {"tfe.example.com", "https://app.terraform.io/x", false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(HostEnv, tc.host)
+			err := CheckURL("field", tc.url)
+			if (err == nil) != tc.ok {
+				t.Fatalf("CheckURL(%q) = %v, want ok=%v", tc.url, err, tc.ok)
+			}
+			if err != nil && strings.Contains(err.Error(), tc.url) {
+				t.Errorf("error repeats the URL: %v", err)
+			}
+		})
+	}
+}
+
+func TestCallsRefuseOtherHosts(t *testing.T) {
+	var calls atomic.Int32
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	// The service may call app.terraform.io only; the test server is another host
+	t.Setenv(HostEnv, "")
+
+	if err := DownloadPlan(context.Background(), server.URL, "token", filepath.Join(t.TempDir(), "plan.json")); err == nil {
+		t.Error("DownloadPlan called another host")
+	}
+	if err := DownloadConfigVersion(context.Background(), server.URL, "token", t.TempDir()); err == nil {
+		t.Error("DownloadConfigVersion called another host")
+	}
+	if err := SendPatchRequest(server.URL, []byte(`{}`), "token"); err == nil {
+		t.Error("SendPatchRequest called another host")
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("the other host received %d requests, want 0", n)
+	}
 }

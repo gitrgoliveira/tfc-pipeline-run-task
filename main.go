@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -37,31 +36,6 @@ var errQueueFull = errors.New("job queue is full: queue a new run in TFC later")
 
 // safeName matches values that can be used as part of a directory name.
 var safeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-
-// hostEnv names the environment variable that sets the one host the service
-// downloads from and reports to. It defaults to HCP Terraform; set it for
-// Terraform Enterprise.
-const hostEnv = "TFC_RUN_TASK_HOST"
-
-const defaultHost = "app.terraform.io"
-
-// checkTFCURL accepts an empty URL, or an https URL on the Terraform host. The
-// access token goes to these URLs, so a request cannot choose another host. The
-// error leaves out the URL, which can be signed.
-func checkTFCURL(field, raw string) error {
-	if raw == "" {
-		return nil
-	}
-	host := os.Getenv(hostEnv)
-	if host == "" {
-		host = defaultHost
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Host, host) {
-		return fmt.Errorf("ERROR: %s must be an https URL on %s: set %s to use another host", field, host, hostEnv)
-	}
-	return nil
-}
 
 // maxBodyBytes caps the request body, which is read before its signature can be
 // checked. Run task payloads are only a few KB.
@@ -102,7 +76,7 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 		"plan_json_api_url":                  payload.PlanJsonAPIURL,
 		"task_result_callback_url":           payload.TaskResultCallbackURL,
 	} {
-		if err := checkTFCURL(field, raw); err != nil {
+		if err := rt.CheckURL(field, raw); err != nil {
 			return err
 		}
 	}

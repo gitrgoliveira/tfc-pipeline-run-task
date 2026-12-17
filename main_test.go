@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +51,7 @@ func TestProcessJobCleansWorkspaceOnError(t *testing.T) {
 	pattern := filepath.Join(tmpDir, "job-*")
 
 	var created []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The failure report is sent while the workspace still exists
 		created, _ = filepath.Glob(pattern)
 	}))
@@ -90,7 +91,7 @@ func TestProcessJobWorkspaceIsPrivate(t *testing.T) {
 	pattern := filepath.Join(tmpDir, "job-*")
 
 	modes := map[string]os.FileMode{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The workspace is still there while the result is reported
 		matches, _ := filepath.Glob(pattern)
 		for _, workspace := range matches {
@@ -135,7 +136,7 @@ func TestProcessJobIgnoresPredictablePath(t *testing.T) {
 	var reported bool
 	var targetEntries []os.DirEntry
 	var readErr error
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPatch {
 			reported = true
 			targetEntries, readErr = os.ReadDir(targetDir)
@@ -177,7 +178,7 @@ func TestProcessJobReportsFailures(t *testing.T) {
 	gz.Close()
 
 	var report string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPatch:
 			body, _ := io.ReadAll(r.Body)
@@ -264,7 +265,7 @@ func TestProcessJobPastDeadline(t *testing.T) {
 
 	var downloaded bool
 	var report string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/config" {
 			downloaded = true
 			http.Error(w, "unexpected download", http.StatusInternalServerError)
@@ -314,7 +315,7 @@ func TestProcessJobCanceledBeforeStart(t *testing.T) {
 
 	var downloaded bool
 	var report string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/config" {
 			downloaded = true
 			http.Error(w, "unexpected download", http.StatusInternalServerError)
@@ -366,7 +367,7 @@ func TestProcessJobFailsOnNonZeroExit(t *testing.T) {
 	}
 
 	var report string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		report = string(body)
 	}))
@@ -477,7 +478,7 @@ func TestProcessJobReportsFinalPatchFailure(t *testing.T) {
 	}
 
 	var bodies []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPatch {
 			return
 		}
@@ -536,7 +537,7 @@ func TestProcessJobDoesNotLogScriptOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer server.Close()
 
 	processJob(context.Background(), Job{
@@ -683,7 +684,7 @@ func TestProcessJobsStopsOnCancel(t *testing.T) {
 
 	var mu sync.Mutex
 	var reports []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		reports = append(reports, string(body))
@@ -773,7 +774,7 @@ func TestReportQueuedJobs(t *testing.T) {
 
 	var mu sync.Mutex
 	var reports []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		reports = append(reports, string(body))
@@ -866,7 +867,7 @@ func TestProcessJobReplacesConfigLinks(t *testing.T) {
 			}
 
 			var report string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodPatch:
 					body, _ := io.ReadAll(r.Body)
@@ -956,7 +957,7 @@ func TestProcessJobDownloadInterrupted(t *testing.T) {
 			release := make(chan struct{})
 			var mu sync.Mutex
 			var report string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/download" {
 					if tc.cancelOnDownload {
 						cancel()
@@ -1013,36 +1014,6 @@ func TestProcessJobDownloadInterrupted(t *testing.T) {
 	}
 }
 
-func TestCheckTFCURL(t *testing.T) {
-	cases := map[string]struct {
-		host, url string
-		ok        bool
-	}{
-		"empty":            {"", "", true},
-		"default host":     {"", "https://app.terraform.io/api/v2/runs/run-1/plan", true},
-		"host case":        {"", "https://APP.terraform.io/x", true},
-		"other host":       {"", "https://example.com/x", false},
-		"look-alike host":  {"", "https://app.terraform.io.example.com/x", false},
-		"user info":        {"", "https://app.terraform.io@example.com/x", false},
-		"plain http":       {"", "http://app.terraform.io/x", false},
-		"no scheme":        {"", "app.terraform.io/x", false},
-		"enterprise host":  {"tfe.example.com", "https://tfe.example.com/x", true},
-		"default when set": {"tfe.example.com", "https://app.terraform.io/x", false},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(hostEnv, tc.host)
-			err := checkTFCURL("field", tc.url)
-			if (err == nil) != tc.ok {
-				t.Fatalf("checkTFCURL(%q) = %v, want ok=%v", tc.url, err, tc.ok)
-			}
-			if err != nil && strings.Contains(err.Error(), tc.url) {
-				t.Errorf("error repeats the URL: %v", err)
-			}
-		})
-	}
-}
-
 func TestHandlePayloadRejectsOtherHosts(t *testing.T) {
 	for field, payload := range map[string]rt.RunTaskPayload{
 		"configuration_version_download_url": {RunID: "run-abc", Stage: "test", ConfigurationVersionDownloadURL: "https://example.com/x"},
@@ -1054,4 +1025,21 @@ func TestHandlePayloadRejectsOtherHosts(t *testing.T) {
 			t.Errorf("handlePayload with a bad %s = %v, want an error naming it", field, err)
 		}
 	}
+}
+
+// newTestServer starts a TLS test server, trusts its certificate for the
+// default HTTP transport and makes it the one host the service may call.
+func newTestServer(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	s := httptest.NewTLSServer(h)
+	t.Cleanup(s.Close)
+	prev := http.DefaultTransport
+	http.DefaultTransport = s.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = prev })
+	u, err := url.Parse(s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(rt.HostEnv, u.Host)
+	return s
 }

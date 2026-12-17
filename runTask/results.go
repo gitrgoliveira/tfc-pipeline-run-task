@@ -113,6 +113,10 @@ func sendPatch(ctx context.Context, url string, payload []byte, authToken string
 	ctx, cancel := context.WithTimeout(ctx, reportTimeout/reportAttempts)
 	defer cancel()
 
+	if err := CheckURL("result report URL", url); err != nil {
+		return false, err
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(payload))
 	if err != nil {
 		return false, redactURLError(err)
