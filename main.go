@@ -1,14 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
+	"time"
 
 	rt "tfc-pipeline-run-task/runTask"
 )
@@ -18,10 +24,28 @@ import (
 type Job struct {
 	Payload rt.RunTaskPayload
 	Path    string
+	// Deadline ends the job's downloads and scripts
+	Deadline time.Time
 }
 
 // Queue to store the jobs (JSON payloads)
 var jobQueue = make(chan Job, 200)
+
+// errQueueFull is returned when the job queue cannot take another job.
+var errQueueFull = errors.New("job queue is full: queue a new run in TFC later")
+
+// safeName matches values that can be used as part of a directory name.
+var safeName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// maxBodyBytes caps the request body, which is read before its signature can be
+// checked. Run task payloads are only a few KB.
+const maxBodyBytes = 1 << 20
+
+// jobTimeout is how long a job's downloads and scripts may take, counted from
+// when its request arrived, so time spent in the queue is included. The access
+// token TFC sends lasts 10 minutes, and no result can be reported after that.
+// This leaves time for the report: the whole job ends within about 8 minutes.
+const jobTimeout = 7 * time.Minute
 
 // isScriptPath reports whether filename stays inside the "scripts" directory.
 func isScriptPath(filename string) bool {
@@ -30,9 +54,11 @@ func isScriptPath(filename string) bool {
 }
 
 func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) error {
-	log.Printf("Received filename: %s\n", filename)
-	log.Printf("Received shasum: %s\n", shasum)
-	log.Printf("Received payload: %v\n", payload)
+	log.Printf("Received filename: %q\n", filename)
+	log.Printf("Received shasum: %q\n", shasum)
+	// Never log the whole payload: it holds the access token. run_id and stage are
+	// quoted because they are not validated yet.
+	log.Printf("Received payload for run %q, stage %q\n", payload.RunID, payload.Stage)
 
 	// Only run files under the "scripts" directory. This must happen before the
 	// filesystem is touched.
@@ -40,25 +66,50 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 		return fmt.Errorf("ERROR: path must be inside `scripts`")
 	}
 
+	// RunID and Stage go into the name of the job's workspace directory
+	if !safeName.MatchString(payload.RunID) || !safeName.MatchString(payload.Stage) {
+		return fmt.Errorf("ERROR: invalid run_id or stage: use only letters, digits, _ and -")
+	}
+
+	for field, raw := range map[string]string{
+		"configuration_version_download_url": payload.ConfigurationVersionDownloadURL,
+		"plan_json_api_url":                  payload.PlanJsonAPIURL,
+		"task_result_callback_url":           payload.TaskResultCallbackURL,
+	} {
+		if err := rt.CheckURL(field, raw); err != nil {
+			return err
+		}
+	}
+
 	// Check if file exists
 	if _, err := os.Stat(filename); os.IsNotExist(err) {
-		return fmt.Errorf("ERROR: File %s does not exist", filename)
+		return fmt.Errorf("ERROR: File %q does not exist", filename)
+	}
+
+	expectedHash, ok := strings.CutPrefix(shasum, "sha256:")
+	if !ok || expectedHash == "" {
+		return fmt.Errorf("ERROR: URL must include ?shasum=sha256:<hash of the script>")
 	}
 
 	// if it exists, check it matches the shasum256
-	matches, err := FileMatchesSHA256(filename, strings.Split(shasum, ":")[1])
+	matches, err := FileMatchesSHA256(filename, expectedHash)
 	if err != nil {
-		return fmt.Errorf("ERROR when calculating hash %s", err.Error())
+		// The path is from the request, so quote it: leave out the unquoted copy in err
+		cause := err
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			cause = pathErr.Err
+		}
+		return fmt.Errorf("ERROR when calculating hash of %q: %v; check that the path is a readable file", filename, cause)
 	}
 	// if it doesn't, return 400 Bad Request
 	if !matches {
-		message := fmt.Sprintf("File %s does not match the checksum", filename)
+		message := fmt.Sprintf("File %q does not match the checksum: set ?shasum= in the run task URL to sha256:<the script's current sha256>", filename)
 		log.Println(message)
-		// rt.SendError(message, payload)
-		return fmt.Errorf(message)
+		return errors.New(message)
 	}
 
-	log.Printf("File %s exists and matches the checksum\n", filename)
+	log.Printf("File %q exists and matches the checksum\n", filename)
 
 	if payload.Stage == "test" {
 		log.Println("Test payload received. Job will not be aded to the queue")
@@ -67,14 +118,18 @@ func handlePayload(payload rt.RunTaskPayload, filename string, shasum string) er
 
 	// Create a new job with the payload and the path
 	job := Job{
-		Payload: payload,
-		Path:    filename,
+		Payload:  payload,
+		Path:     filename,
+		Deadline: time.Now().Add(jobTimeout),
 	}
 
-	// Add the job to the queue
-	jobQueue <- job
-
-	return nil
+	// Add the job to the queue without blocking the HTTP handler
+	select {
+	case jobQueue <- job:
+		return nil
+	default:
+		return errQueueFull
+	}
 }
 
 func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
@@ -85,9 +140,22 @@ func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		status := http.StatusBadRequest
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+
+	// Reject requests that were not signed with the shared key
+	if !validSignature([]byte(os.Getenv(hmacKeyEnv)), body, r.Header.Get(signatureHeader)) {
+		message := fmt.Sprintf("invalid signature: check that the request has the %s header and that the run task HMAC key matches %s", signatureHeader, hmacKeyEnv)
+		log.Println("Rejected request:", message)
+		http.Error(w, message, http.StatusUnauthorized)
 		return
 	}
 
@@ -108,7 +176,11 @@ func LocalHandleRequest(w http.ResponseWriter, r *http.Request) {
 	err = handlePayload(payload, filename, shasum256)
 	if err != nil {
 		log.Printf("%s", err.Error())
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if errors.Is(err, errQueueFull) {
+			status = http.StatusServiceUnavailable
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 
@@ -121,127 +193,211 @@ func okResponse(w http.ResponseWriter) {
 	w.Write([]byte("200 OK"))
 }
 
-func main() {
-	// Start the job processor in a separate goroutine
-	go processJobs()
+// newServer limits how long a client can hold a connection: the body has to be
+// read before its signature can be checked.
+func newServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+}
 
+func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "serve":
+			if os.Getenv(hmacKeyEnv) == "" {
+				log.Fatalf("%s must be set to the run task HMAC key", hmacKeyEnv)
+			}
+
 			// Define the HTTP handler function
 			http.HandleFunc("/", LocalHandleRequest)
 
-			// Start the server on port 80
-			log.Println("Server listening on port 80...")
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
 
-			log.Fatal(http.ListenAndServe(":80", nil))
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				processJobs(ctx)
+			}()
+
+			// Start the server on port 80
+			server := newServer(":80")
+			go func() {
+				log.Println("Server listening on port 80...")
+				if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+					log.Fatal(err)
+				}
+			}()
+
+			<-ctx.Done()
+			// Restore default signal handling, so a second Ctrl-C kills the process
+			stop()
+			log.Println("Shutting down")
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				log.Println(err.Error())
+			}
+			// The running job stops its commands, reports and removes its workspace
+			<-done
+			// Report any jobs still queued so TFC does not wait for its own timeout
+			reportQueuedJobs(ctx)
 		}
 	}
 }
 
-func processJobs() {
-	for job := range jobQueue {
-		payload := job.Payload
-
-		log.Printf("Processing %s %+v\n", payload.Stage, payload.RunID)
-		// Add your job processing logic here
-		workspace := fmt.Sprintf("/tmp/%s-%s", payload.RunID, payload.Stage)
-		// Create the workspace directory
-		err := os.MkdirAll(workspace, os.ModePerm)
-		if err != nil {
-			log.Println(err.Error())
-			continue
+// processJobs runs the queued jobs one at a time until ctx is done.
+func processJobs(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case job := <-jobQueue:
+			processJob(ctx, job)
 		}
+	}
+}
 
-		if payload.ConfigurationVersionDownloadURL != "" {
-			err := rt.DownloadConfigVersion(payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
-			if err != nil {
-				log.Println(err.Error())
-			}
-		}
-
-		// write the paylod to a file
-		payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
-		payloadFile, err := os.Create(payloadFilePath)
-		if err != nil {
-			log.Println(err.Error())
-			continue
-		}
-		// Convert the payload to JSON
-		jsonData, err := json.Marshal(payload)
-		if err != nil {
-			log.Println(err.Error())
+// reportQueuedJobs reports every job still left in jobQueue once shutdown has
+// stopped the worker and HTTP server. Because ctx is already canceled,
+// processJob reports the shutdown failure without running anything.
+func reportQueuedJobs(ctx context.Context) {
+	for {
+		select {
+		case job := <-jobQueue:
+			processJob(ctx, job)
+		default:
 			return
 		}
+	}
+}
 
-		// Write the payload to the file
-		_, err = payloadFile.Write(jsonData)
-		if err != nil {
-			log.Println(err.Error())
-			continue
-		}
-		payloadFile.Close()
-
-		// Download the plan file from the url in job.Payload.PlanJsonAPIURL
-		if payload.PlanJsonAPIURL == "" {
-			log.Println("No plan file to download")
-		} else {
-			planFilePath := fmt.Sprintf("%s/plan.json", workspace)
-			err = rt.DownloadPlan(payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
-			if err != nil {
-				log.Println(err.Error())
-				continue
+// hasErrorTag reports whether any command outcome carries an error status tag.
+func hasErrorTag(results []rt.RunTaskOutcome) bool {
+	for _, outcome := range results {
+		for _, tag := range outcome.Attributes.Tags.Status {
+			if tag.Level == "error" {
+				return true
 			}
 		}
+	}
+	return false
+}
 
-		// Run the bash script
-		results, err := RunCommands(workspace, job.Path, job.Payload)
-		if err != nil {
+func processJob(parent context.Context, job Job) {
+	payload := job.Payload
+
+	log.Printf("Processing %s %+v\n", payload.Stage, payload.RunID)
+
+	// fail reports a failed run task, so TFC does not wait for a timeout. TFC gets
+	// only the message; the error itself stays in the server log.
+	fail := func(message string, err error) {
+		log.Println(err.Error())
+		if err := rt.SendError(message+", see the run task server log", payload); err != nil {
 			log.Println(err.Error())
-			continue
 		}
+	}
 
-		errorFound := false
+	// A new directory for every job, readable only by this user: it holds the access token.
+	// Its name carries nothing from the request.
+	workspace, err := os.MkdirTemp("", "job-*")
+	if err != nil {
+		fail("Could not create the job workspace", err)
+		return
+	}
+	defer os.RemoveAll(workspace)
 
-		// Check if any result is failed
-		for _, outcome := range results {
-			if outcome.Attributes.Tags.Status != nil {
-				for _, tag := range outcome.Attributes.Tags.Status {
-					if tag.Level == "error" {
-						log.Println("Found at least one result with an error tag")
-						errorFound = true
-						break
-					}
-				}
-				if errorFound {
-					break
-				}
-			}
+	ctx, cancel := context.WithDeadline(parent, job.Deadline)
+	defer cancel()
 
-		}
-		var finalPayload rt.RunTaskResult
-		if errorFound {
-			log.Println("At least one command failed")
-			// Create a failed result with the results from all commands that were run.
-			finalPayload = rt.CreateFailedResult("At least one command failed", results)
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			fail(fmt.Sprintf("The job waited in the queue past its time limit of %s (queue a new run in TFC)", jobTimeout), err)
 		} else {
-			log.Println("All commands passed")
-			finalPayload = rt.CreatePassedResult("All commands passed", results)
+			fail("The run task server is shutting down", err)
 		}
+		return
+	}
 
-		jsonResultData, err := json.Marshal(finalPayload)
-		if err != nil {
-			log.Fatalf("Failed to marshal final payload: %v", err)
-			continue
+	// failDownload tells TFC when shutdown or the job's time limit stopped a
+	// download, instead of blaming TFC or the network. It checks ctx.Err(), not
+	// err, because the HTTP client's own timeout also matches DeadlineExceeded.
+	failDownload := func(what string, err error) {
+		switch ctx.Err() {
+		case context.Canceled:
+			fail("The run task server is shutting down, so the "+what+" download was stopped", err)
+		case context.DeadlineExceeded:
+			fail(fmt.Sprintf("The %s download was still running at the job's time limit of %s", what, jobTimeout), err)
+		default:
+			fail("Could not download the "+what, err)
 		}
-		// For debugging
-		log.Println("Sending Payload: ", string(jsonResultData))
-		err = rt.SendPatchRequest(payload.TaskResultCallbackURL, jsonResultData, payload.AccessToken)
-		if err != nil {
-			log.Println(err.Error())
-			continue
-		}
+	}
 
-		os.RemoveAll(workspace)
+	if payload.ConfigurationVersionDownloadURL != "" {
+		err := rt.DownloadConfigVersion(ctx, payload.ConfigurationVersionDownloadURL, payload.AccessToken, workspace)
+		if err != nil {
+			// Never run the scripts against a missing or partial configuration.
+			failDownload("configuration", err)
+			return
+		}
+	}
+
+	// Write the payload to a file
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		fail("Could not prepare the job payload", err)
+		return
+	}
+	payloadFilePath := fmt.Sprintf("%s/payload.json", workspace)
+	// The configuration archive can ship a symlink or hard link named payload.json
+	if err := rt.RemoveExistingFile(payloadFilePath); err != nil {
+		fail("Could not write the job payload", err)
+		return
+	}
+	if err := os.WriteFile(payloadFilePath, jsonData, 0o600); err != nil {
+		fail("Could not write the job payload", err)
+		return
+	}
+
+	// Download the plan file from the url in job.Payload.PlanJsonAPIURL
+	if payload.PlanJsonAPIURL == "" {
+		log.Println("No plan file to download")
+	} else {
+		planFilePath := fmt.Sprintf("%s/plan.json", workspace)
+		err = rt.DownloadPlan(ctx, payload.PlanJsonAPIURL, payload.AccessToken, planFilePath)
+		if err != nil {
+			failDownload("plan", err)
+			return
+		}
+	}
+
+	// Run each line of the script as a command, without a shell
+	results, err := RunCommands(ctx, workspace, job.Path, job.Payload)
+	if err != nil {
+		fail("Could not run the script", err)
+		return
+	}
+
+	var finalPayload rt.RunTaskResult
+	if hasErrorTag(results) {
+		log.Println("At least one command failed")
+		// Create a failed result with the results from all commands that were run.
+		finalPayload = rt.CreateFailedResult("At least one command failed", results)
+	} else {
+		log.Println("All commands passed")
+		finalPayload = rt.CreatePassedResult("All commands passed", results)
+	}
+
+	jsonResultData, err := json.Marshal(finalPayload)
+	if err != nil {
+		fail("Could not prepare the task result", err)
+		return
+	}
+	err = rt.SendPatchRequest(payload.TaskResultCallbackURL, jsonResultData, payload.AccessToken)
+	if err != nil {
+		fail("Could not report the task result", err)
 	}
 }

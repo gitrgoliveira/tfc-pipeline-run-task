@@ -21,4 +21,4 @@ buildDocker:
 	@docker build -t $(BINARY_NAME) .
 	
 runDocker: buildDocker
-	@docker run -p 80:80 $(BINARY_NAME)
+	@docker run -p 80:80 -e TFC_RUN_TASK_HMAC_KEY $(BINARY_NAME)
