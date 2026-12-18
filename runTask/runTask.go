@@ -54,10 +54,11 @@ func redactURLError(err error) error {
 // getWithToken sends a GET request with a bearer token. The caller closes the
 // body of the response it gets back.
 func getWithToken(ctx context.Context, url, token, request string) (*http.Response, error) {
-	if err := CheckURL(request+" URL", url); err != nil {
+	target, err := ResolveURL(request+" URL", url)
+	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, redactURLError(err)
 	}

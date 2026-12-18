@@ -832,3 +832,14 @@ func TestCallsRefuseOtherHosts(t *testing.T) {
 		t.Errorf("the other host received %d requests, want 0", n)
 	}
 }
+
+func TestResolveURLKeepsPathAndQuery(t *testing.T) {
+	t.Setenv(HostEnv, "")
+	got, err := ResolveURL("field", "https://app.terraform.io/api/v2/runs/run-1/plan?sig=a%2Fb&x=1#frag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://app.terraform.io/api/v2/runs/run-1/plan?sig=a%2Fb&x=1"; got != want {
+		t.Errorf("ResolveURL = %q, want %q", got, want)
+	}
+}
