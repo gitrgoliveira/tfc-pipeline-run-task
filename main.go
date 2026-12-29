@@ -49,6 +49,11 @@ const jobTimeout = 7 * time.Minute
 
 // isScriptPath reports whether filename stays inside the "scripts" directory.
 func isScriptPath(filename string) bool {
+	// No ".." even where Clean would resolve it: the file is opened by the name
+	// as given, and ".." after a symlink can leave the directory.
+	if strings.Contains(filename, "..") {
+		return false
+	}
 	clean := filepath.Clean(filename)
 	return filepath.IsLocal(clean) && strings.HasPrefix(clean, "scripts"+string(filepath.Separator))
 }
