@@ -31,6 +31,8 @@ func TestIsScriptPath(t *testing.T) {
 		"./main.go":                false,
 		"./scripts":                false,
 		"./scripts/../main.go":     false,
+		"./scripts/sub/../x.sh":    false,
+		"./scripts/link/../x.sh":   false,
 		"./scripts-evil/x.sh":      false,
 		"./../scripts/pre_plan.sh": false,
 		"/scripts/pre_plan.sh":     false,
